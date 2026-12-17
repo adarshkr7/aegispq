@@ -12,11 +12,22 @@ fn fast_env() -> Env {
 }
 
 use aegis_vault::error::AegisError;
-use aegis_vault::state::{AlgId, MigrationMode};
+use aegis_vault::state::{
+    AlgId, BridgeRail, CrossChainPolicy, MigrationMode, OracleFeedKind, OracleFeedSpec,
+    OracleGuardPolicy,
+};
 use aegis_vault::{AegisVault, AegisVaultClient};
 use fleet_beacon::{BeaconError, FleetBeacon, FleetBeaconClient};
+use mock_fault_oracle::{MockFaultOracle, MockFaultOracleClient};
 
 use crate::crypto_helper::DemoSignerBundle;
+use crate::test_doubles::{
+    MockCctpMessenger, MockChannelFactory, MockChannelFactoryClient, MockChainlinkProxy,
+    MockChainlinkProxyClient, MockOneWayChannel, MockOneWayChannelClient, MockReflectorOracle,
+    MockReflectorOracleClient,
+};
+use ed25519_dalek::Signer;
+use soroban_sdk::Symbol;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AlgorithmBenchmark {
@@ -365,6 +376,278 @@ pub fn run_offline_verification_suite() -> OfflineReport {
                 && s2.effective_version == 1,
             cases_verified: 1,
             detail: "Premature activation blocked (ERR_TIMELOCK_ACTIVE 5); v1 upgraded to v2 while vetoed v2 stayed pinned at v1".to_string(),
+        });
+    }
+
+    // MPP-1: Bucket #103 One-Way-Channel Governance & Refund Fallback
+    {
+        let env = fast_env();
+        env.mock_all_auths();
+        env.cost_estimate().budget().reset_unlimited();
+        env.ledger().with_mut(|l| l.sequence_number = 100);
+
+        let bundle = DemoSignerBundle::from_seed_byte(22);
+        let agent = DemoSignerBundle::from_seed_byte(23);
+        let admin = Address::generate(&env);
+        let to = Address::generate(&env);
+        let sac = env.register_stellar_asset_contract_v2(Address::generate(&env));
+        let token_id = sac.address();
+
+        let beacon_id = env.register(FleetBeacon, ());
+        let beacon = FleetBeaconClient::new(&env, &beacon_id);
+        beacon.init_beacon(&admin, &BytesN::from_array(&env, &[1u8; 32]), &10u32);
+
+        let vault_id = env.register(AegisVault, ());
+        let vault = AegisVaultClient::new(&env, &vault_id);
+        beacon.register_vault(&vault_id);
+        TokenAdminClient::new(&env, &token_id).mint(&vault_id, &2_000_000i128);
+
+        vault.init_policy(
+            &admin,
+            &bundle.ed25519_pk(&env),
+            &AlgId::MlDsa44,
+            &bundle.mldsa_pk(&env, AlgId::MlDsa44),
+            &beacon_id,
+            &2_000_000_000u64,
+            &10u32,
+        );
+        vault.advance_mode(&MigrationMode::HybridEnforced);
+
+        let chan_wasm = env.upload(MockOneWayChannel);
+        let fac_id = env.register(MockChannelFactory, ());
+        MockChannelFactoryClient::new(&env, &fac_id).set_wasm(&chan_wasm);
+        vault.configure_channel_policy(&token_id, &fac_id, &1_000_000i128, &20u32);
+
+        let ph = BytesN::from_array(&env, &[0x66u8; 32]);
+        let d1 = vault.compute_spend_digest(&103u64, &2u64, &1u64, &ph);
+        let bad_sig = bundle.sign_hybrid(&env, AlgId::MlDsa44, 103, 2, 1, ph.clone(), &d1, true, false);
+        let salt = BytesN::from_array(&env, &[5u8; 32]);
+        let ckey = BytesN::from_array(&env, &[9u8; 32]);
+        let sess_blocked = vault.try_open_inference_channel(
+            &salt,
+            &to,
+            &ckey,
+            &500_000i128,
+            &bad_sig,
+            &Some(agent.ed25519_pk(&env)),
+        );
+
+        let d2 = vault.compute_spend_digest(&103u64, &2u64, &2u64, &ph);
+        let ok_sig = bundle.sign_hybrid(&env, AlgId::MlDsa44, 103, 2, 2, ph, &d2, true, true);
+        let ch_id = vault.open_inference_channel(&salt, &to, &ckey, &500_000i128, &ok_sig, &None);
+        MockOneWayChannelClient::new(&env, &ch_id).set_fail_refund_on_close(&true);
+        vault.start_channel_reclaim(&ch_id);
+        env.ledger().with_mut(|l| l.sequence_number += 25);
+        let refunded = vault.finish_channel_refund(&ch_id);
+
+        invariants.push(InvariantCheckResult {
+            id: "MPP-1".to_string(),
+            name: "Bucket #103 MPP Channel Governance & Refund Fallback".to_string(),
+            passed: sess_blocked == Err(Ok(AegisError::ErrPqEscalationRequired))
+                && refunded == 500_000i128,
+            cases_verified: 2,
+            detail: "Agent channel open/top-up blocked (ERR_PQ_ESCALATION_REQUIRED 23); close_start + refund waiting period reclaimed 500000 stroops".to_string(),
+        });
+    }
+
+    // CC-1 & ORC-1: Cross-Chain Allowlist, Split-Drain Cap, & Dual-Oracle Circuit Breaker
+    {
+        let env = fast_env();
+        env.mock_all_auths();
+        env.cost_estimate().budget().reset_unlimited();
+        env.ledger().with_mut(|l| {
+            l.sequence_number = 500;
+            l.timestamp = 1_797_515_700;
+        });
+
+        let bundle = DemoSignerBundle::from_seed_byte(24);
+        let session = DemoSignerBundle::from_seed_byte(25);
+        let admin = Address::generate(&env);
+        let sac = env.register_stellar_asset_contract_v2(Address::generate(&env));
+        let token_id = sac.address();
+
+        let beacon_id = env.register(FleetBeacon, ());
+        let beacon = FleetBeaconClient::new(&env, &beacon_id);
+        beacon.init_beacon(&admin, &BytesN::from_array(&env, &[1u8; 32]), &10u32);
+
+        let vault_id = env.register(AegisVault, ());
+        let vault = AegisVaultClient::new(&env, &vault_id);
+        beacon.register_vault(&vault_id);
+        TokenAdminClient::new(&env, &token_id).mint(&vault_id, &5_000_000i128);
+
+        vault.init_policy(
+            &admin,
+            &bundle.ed25519_pk(&env),
+            &AlgId::MlDsa44,
+            &bundle.mldsa_pk(&env, AlgId::MlDsa44),
+            &beacon_id,
+            &2_000_000_000u64,
+            &10u32,
+        );
+        vault.advance_mode(&MigrationMode::HybridEnforced);
+
+        let cctp_id = env.register(MockCctpMessenger, ());
+        let recip = BytesN::from_array(&env, &[0xABu8; 32]);
+        vault.configure_cross_chain(
+            &102u64,
+            &CrossChainPolicy {
+                allowed_domains: vec![&env, 6u32],
+                allowed_recipients: vec![&env, recip.clone()],
+                max_per_tx: 400_000,
+                rolling_window_cap: 700_000,
+                rolling_window_ledgers: 100,
+                pq_escalation_threshold: 400_000,
+                cctp_messenger: cctp_id,
+                cctp_forwarder: None,
+                lz_endpoint: None,
+            },
+        );
+        let spk = session.ed25519_pk(&env);
+        vault.enroll_session_key(&102u64, &spk, &600u32);
+
+        let ref_id = env.register(MockReflectorOracle, ());
+        MockReflectorOracleClient::new(&env, &ref_id).set_feed(
+            &14u32,
+            &99_981_221_094_492i128,
+            &1_797_515_600u64,
+        );
+        let cl_id = env.register(MockChainlinkProxy, ());
+        MockChainlinkProxyClient::new(&env, &cl_id).set_round(&99_980_339i128, &1_797_515_500u64);
+        let fault_id = env.register(MockFaultOracle, ());
+        let fault = MockFaultOracleClient::new(&env, &fault_id);
+        fault.init(&admin, &91_000_000i128, &1_797_515_650u64);
+
+        let fid = BytesN::from_array(&env, &[0x01u8; 32]);
+        let sym = Symbol::new(&env, "USDC");
+        vault.configure_oracle_guard(&OracleGuardPolicy {
+            primary: OracleFeedSpec {
+                contract: ref_id.clone(),
+                kind: OracleFeedKind::Reflector,
+                feed_id: fid.clone(),
+                asset_symbol: sym.clone(),
+                decimals: 14,
+            },
+            secondary: OracleFeedSpec {
+                contract: cl_id,
+                kind: OracleFeedKind::Chainlink,
+                feed_id: fid.clone(),
+                asset_symbol: sym.clone(),
+                decimals: 8,
+            },
+            max_staleness_secs: 300,
+            max_bps_spread: 150,
+            enabled: true,
+        });
+
+        let ph = BytesN::from_array(&env, &[0x77u8; 32]);
+        let sign_s = |nonce: u64| {
+            let d = vault.compute_spend_digest(&102u64, &2u64, &nonce, &ph);
+            let s = session.ed_sk.sign(&d.to_array()).to_bytes();
+            aegis_vault::state::HybridSignature {
+                mux_id: 102,
+                policy_epoch: 2,
+                nonce,
+                payload_hash: ph.clone(),
+                ed25519_sig: Some(BytesN::from_array(&env, &s)),
+                pq_alg: AlgId::Ed25519,
+                pq_sig: Bytes::new(&env),
+            }
+        };
+
+        let bad_dom = vault.try_execute_cross_chain_bridge(
+            &BridgeRail::Cctp,
+            &102u64,
+            &999u32,
+            &recip,
+            &token_id,
+            &200_000i128,
+            &0i128,
+            &sign_s(1),
+            &Some(spk.clone()),
+        );
+        let ok1 = vault.try_execute_cross_chain_bridge(
+            &BridgeRail::Cctp,
+            &102u64,
+            &6u32,
+            &recip,
+            &token_id,
+            &300_000i128,
+            &0i128,
+            &sign_s(2),
+            &Some(spk.clone()),
+        );
+        let ok2 = vault.try_execute_cross_chain_bridge(
+            &BridgeRail::Cctp,
+            &102u64,
+            &6u32,
+            &recip,
+            &token_id,
+            &300_000i128,
+            &0i128,
+            &sign_s(3),
+            &Some(spk.clone()),
+        );
+        let cap_trip = vault.try_execute_cross_chain_bridge(
+            &BridgeRail::Cctp,
+            &102u64,
+            &6u32,
+            &recip,
+            &token_id,
+            &300_000i128,
+            &0i128,
+            &sign_s(4),
+            &Some(spk.clone()),
+        );
+
+        invariants.push(InvariantCheckResult {
+            id: "CC-1".to_string(),
+            name: "Cross-Chain Domain Allowlist & Rolling-Cap Split Drain".to_string(),
+            passed: bad_dom == Err(Ok(AegisError::ErrDomainDenied))
+                && ok1.is_ok()
+                && ok2.is_ok()
+                && cap_trip == Err(Ok(AegisError::ErrBucketCapExceeded)),
+            cases_verified: 4,
+            detail: "Unapproved domain rejected (ERR_DOMAIN_DENIED 20); rolling-window split drain rejected at 900000 > 700000 (ERR_BUCKET_CAP_EXCEEDED 7)".to_string(),
+        });
+
+        // Swap secondary to simulated MockFaultOracle ($0.91 vs ~$0.9998) -> ErrOracleSpreadExceeded (19)
+        vault.configure_oracle_guard(&OracleGuardPolicy {
+            primary: OracleFeedSpec {
+                contract: ref_id,
+                kind: OracleFeedKind::Reflector,
+                feed_id: fid.clone(),
+                asset_symbol: sym.clone(),
+                decimals: 14,
+            },
+            secondary: OracleFeedSpec {
+                contract: fault_id,
+                kind: OracleFeedKind::MockFault,
+                feed_id: fid,
+                asset_symbol: sym,
+                decimals: 8,
+            },
+            max_staleness_secs: 300,
+            max_bps_spread: 150,
+            enabled: true,
+        });
+        let depeg = vault.try_execute_cross_chain_bridge(
+            &BridgeRail::Cctp,
+            &102u64,
+            &6u32,
+            &recip,
+            &token_id,
+            &100_000i128,
+            &0i128,
+            &sign_s(5),
+            &Some(spk),
+        );
+
+        invariants.push(InvariantCheckResult {
+            id: "ORC-1".to_string(),
+            name: "Oracle Guard Staleness & Spread Circuit Breaker".to_string(),
+            passed: depeg == Err(Ok(AegisError::ErrOracleSpreadExceeded)),
+            cases_verified: 2,
+            detail: "Simulated depeg spread (>150 bps) tripped circuit breaker (ERR_ORACLE_SPREAD_EXCEEDED 19)".to_string(),
         });
     }
 

@@ -46,6 +46,19 @@ enum Commands {
         #[arg(long)]
         digest_hex: String,
     },
+    /// Poll Circle Iris Sandbox V2 attestation API for a Stellar Domain 27 CCTP burn tx
+    IrisPoll {
+        #[arg(long)]
+        tx_hash: String,
+        #[arg(long, default_value_t = 27)]
+        source_domain: u32,
+        #[arg(long, default_value = "https://iris-api-sandbox.circle.com")]
+        iris_url: String,
+        #[arg(long, default_value_t = 120)]
+        timeout_secs: u64,
+        #[arg(long, default_value_t = false)]
+        once: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,8 +72,22 @@ struct TestnetDeployment {
     vault_1_id: String,
     vault_2_id: String,
     token_id: String,
+    usdc_token_id: Option<String>,
+    channel_factory_id: Option<String>,
+    mpp_channel_id: Option<String>,
+    mpp_close_tx_hash: Option<String>,
+    cctp_messenger_id: Option<String>,
+    cctp_forwarder_id: Option<String>,
+    cctp_burn_tx_hash: Option<String>,
+    cctp_evm_mint_tx_hash: Option<String>,
+    cctp_forward_tx_hash: Option<String>,
+    reflector_oracle_id: Option<String>,
+    chainlink_oracle_id: Option<String>,
+    mock_fault_oracle_id: Option<String>,
+    lz_endpoint_status: Option<String>,
     muxed_bucket_101: String,
     muxed_bucket_102: String,
+    muxed_bucket_103: Option<String>,
     muxed_spend_target_w101: Option<String>,
     tx_hashes: Vec<String>,
 }
@@ -74,6 +101,8 @@ struct CombinedJudgeReport {
     testnet_deployment: Option<TestnetDeployment>,
     testnet_event_audit: Option<EventAuditResult>,
     beacon_event_audit: Option<EventAuditResult>,
+    mpp_channel_event_audit: Option<EventAuditResult>,
+    iris_attestation_status: Option<String>,
 }
 
 fn main() -> Result<()> {
@@ -95,6 +124,8 @@ fn main() -> Result<()> {
                 testnet_deployment: None,
                 testnet_event_audit: None,
                 beacon_event_audit: None,
+                mpp_channel_event_audit: None,
+                iris_attestation_status: None,
             };
             write_json_pretty(&out_report, &combined)?;
             println!(
@@ -136,7 +167,48 @@ fn main() -> Result<()> {
                 &dep.tx_hashes,
             )?;
 
-            let total_ev = ev_audit.total_events_decoded + beacon_audit.total_events_decoded;
+            let mpp_channel_audit = match dep.mpp_channel_id.as_deref() {
+                Some(cid) if !cid.is_empty() => {
+                    let mut mpp_txs = dep.tx_hashes.clone();
+                    if let Some(close_tx) = &dep.mpp_close_tx_hash {
+                        mpp_txs.push(close_tx.clone());
+                    }
+                    audit_contract_events(&dep.rpc_url, cid, dep.deploy_ledger, &mpp_txs).ok()
+                }
+                _ => None,
+            };
+
+            let iris_status = dep.cctp_burn_tx_hash.as_deref().and_then(|tx_hash| {
+                if tx_hash.is_empty() {
+                    return None;
+                }
+                let clean = tx_hash.trim_start_matches("0x");
+                let url = format!(
+                    "https://iris-api-sandbox.circle.com/v2/messages/27?transactionHash={clean}"
+                );
+                let client = reqwest::blocking::Client::builder()
+                    .timeout(std::time::Duration::from_secs(5))
+                    .build()
+                    .ok()?;
+                let resp = client.get(&url).send().ok()?;
+                if !resp.status().is_success() {
+                    return Some(format!("http_{}", resp.status().as_u16()));
+                }
+                let body: serde_json::Value = resp.json().ok()?;
+                let st = body["messages"]
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(|m| m["status"].as_str())
+                    .unwrap_or("pending");
+                Some(st.to_string())
+            });
+
+            let total_ev = ev_audit.total_events_decoded
+                + beacon_audit.total_events_decoded
+                + mpp_channel_audit
+                    .as_ref()
+                    .map(|a| a.total_events_decoded)
+                    .unwrap_or(0);
             let status = if offline.status == "PASS" && ev_audit.total_events_decoded > 0 {
                 "PASS".to_string()
             } else {
@@ -153,6 +225,15 @@ fn main() -> Result<()> {
                 beacon_audit.total_events_decoded,
                 beacon_audit.v1_topics_seen
             );
+            if let Some(ref ma) = mpp_channel_audit {
+                println!(
+                    "[OK]  MPP Channel events ({}): {} decoded -> {:?}",
+                    ma.query_method_used, ma.total_events_decoded, ma.v1_topics_seen
+                );
+            }
+            if let Some(ref ist) = iris_status {
+                println!("[OK]  Circle Iris Sandbox status (Domain 27): {}", ist);
+            }
 
             let combined = CombinedJudgeReport {
                 mode: "testnet".to_string(),
@@ -162,6 +243,8 @@ fn main() -> Result<()> {
                 testnet_deployment: Some(dep),
                 testnet_event_audit: Some(ev_audit),
                 beacon_event_audit: Some(beacon_audit),
+                mpp_channel_event_audit: mpp_channel_audit,
+                iris_attestation_status: iris_status,
             };
             write_json_pretty(&out_report, &combined)?;
             println!(
@@ -203,6 +286,74 @@ fn main() -> Result<()> {
                 "mldsa65_sig": hex::encode(sig_vec)
             });
             println!("{}", serde_json::to_string_pretty(&out)?);
+        }
+        Commands::IrisPoll {
+            tx_hash,
+            source_domain,
+            iris_url,
+            timeout_secs,
+            once,
+        } => {
+            let clean_tx = tx_hash.trim_start_matches("0x");
+            let url = format!(
+                "{}/v2/messages/{}?transactionHash={}",
+                iris_url.trim_end_matches('/'),
+                source_domain,
+                clean_tx
+            );
+            let client = reqwest::blocking::Client::builder()
+                .timeout(std::time::Duration::from_secs(15))
+                .build()?;
+            let deadline =
+                std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+
+            loop {
+                let resp = client.get(&url).send();
+                match resp {
+                    Ok(r) if r.status().is_success() => {
+                        let body: serde_json::Value = r.json()?;
+                        let msg_opt = body["messages"].as_array().and_then(|arr| arr.first());
+                        if let Some(m) = msg_opt {
+                            if m["status"].as_str() == Some("complete") {
+                                let out = serde_json::json!({
+                                    "url": url,
+                                    "status": "complete",
+                                    "message": m["message"],
+                                    "attestation": m["attestation"],
+                                });
+                                println!("{}", serde_json::to_string_pretty(&out)?);
+                                return Ok(());
+                            }
+                        }
+                        if once {
+                            println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                                "url": url,
+                                "status": "pending",
+                                "raw": body
+                            }))?);
+                            return Ok(());
+                        }
+                    }
+                    Ok(r) => {
+                        if once {
+                            println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                                "url": url,
+                                "status": format!("http_{}", r.status().as_u16()),
+                            }))?);
+                            return Ok(());
+                        }
+                    }
+                    Err(e) => {
+                        if once {
+                            anyhow::bail!("Iris query failed: {e}");
+                        }
+                    }
+                }
+                if std::time::Instant::now() >= deadline {
+                    anyhow::bail!("Timed out after {}s polling {}", timeout_secs, url);
+                }
+                std::thread::sleep(std::time::Duration::from_secs(4));
+            }
         }
     }
     Ok(())

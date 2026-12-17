@@ -1,214 +1,233 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
-if [[ "$(pwd)" == /mnt/* ]] && [[ -z "${CARGO_TARGET_DIR:-}" ]]; then
-  export CARGO_TARGET_DIR="$HOME/.cache/aegispq-target"
-fi
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$ROOT_DIR"
+DEPLOY_DIR="$ROOT_DIR/deployments"
+OUT_JSON="$DEPLOY_DIR/testnet.json"
+RPC_URL="${SOROBAN_RPC_URL:-https://soroban-testnet.stellar.org}"
+USDC_TOKEN_ID="${USDC_TOKEN_ID:-CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA}"
+CCTP_MESSENGER_ID="${CCTP_MESSENGER_ID:-CDNG7HXAPBWICI2E3AUBP3YZWZELJLYSB6F5CC7WLDTLTHVM74SLRTHP}"
+CCTP_FORWARDER_ID="${CCTP_FORWARDER_ID:-CA66Q2WFBND6V4UEB7RD4SAXSVIWMD6RA4X3U32ELVFGXV5PJK4T4VSZ}"
+REFLECTOR_ORACLE_ID="${REFLECTOR_ORACLE_ID:-CCYOZJCOPG34LLQQ7N24YXBM7LL62R7ONMZ3G6WZAAYPB5OYKOMJRN63}"
+CHAINLINK_ORACLE_ID="${CHAINLINK_ORACLE_ID:-CBUF6IADAWPWIDWRTHJNINKXHG2UTIQ6TU2F2HRAXWAI7OT3KJPKK6O4}"
+CHAINLINK_USDC_FEED_ID="01a80ff216000332000000000000000000000000000000000000000000000000"
+ONE_WAY_CHANNEL_DIR="${ONE_WAY_CHANNEL_DIR:-/tmp/one-way-channel}"
 
-RPC_URL="https://soroban-testnet.stellar.org"
-
-echo "=== Building Soroban WASMs (Protocol 30 Bell) ==="
-stellar contract build
-
-WASM_DIR="${CARGO_TARGET_DIR:-target}/wasm32v1-none/release"
-VAULT_WASM="$WASM_DIR/aegis_vault.wasm"
-BEACON_WASM="$WASM_DIR/fleet_beacon.wasm"
-WASM_HASH=$(sha256sum "$VAULT_WASM" | awk '{print $1}')
-
-echo "=== Provisioning Testnet Demo Identities (kept strictly local, gitignored) ==="
-if ! stellar keys address aegis-deployer >/dev/null 2>&1; then
-  stellar keys generate aegis-deployer --network testnet --fund
-else
-  stellar keys fund aegis-deployer --network testnet >/dev/null 2>&1 || true
-fi
-if ! stellar keys address aegis-recipient >/dev/null 2>&1; then
-  stellar keys generate aegis-recipient --network testnet --fund
-else
-  stellar keys fund aegis-recipient --network testnet >/dev/null 2>&1 || true
+if grep -qi microsoft /proc/version 2>/dev/null && [[ "$ROOT_DIR" == /mnt/* ]]; then
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/aegispq-target}"
 fi
 
-ADMIN_ADDR=$(stellar keys address aegis-deployer)
-RECIP_ADDR=$(stellar keys address aegis-recipient)
+mkdir -p "$DEPLOY_DIR"
 
-START_LEDGER=$(curl -sS -X POST "$RPC_URL" -H "Content-Type: application/json" \
-  -d '{"jsonrpc":"2.0","id":1,"method":"getLatestLedger"}' | node -e "const fs=require('fs');const d=JSON.parse(fs.readFileSync(0,'utf8'));console.log(d.result.sequence);")
+echo "=== AegisPQ Protocol 30 Full Testnet Deployment (v2: MPP + CCTP + Oracles) ==="
 
-# Allow reusing already-deployed testnet IDs if passed via env vars (e.g., REUSE_DEPLOY=1)
-if [[ "${REUSE_DEPLOY:-0}" == "1" ]] && [[ -n "${VAULT_1_ID:-}" ]]; then
-  echo "Reusing live testnet contracts: Vault1=$VAULT_1_ID Vault2=$VAULT_2_ID Beacon=$BEACON_ID Token=$TOKEN_ID"
-else
-  echo "=== Deploying Testnet Asset & Contracts ==="
-  TOKEN_ID=$(stellar contract asset deploy --asset "AEGIS:$ADMIN_ADDR" --source-account aegis-deployer --network testnet | tail -n 1)
-  BEACON_ID=$(stellar contract deploy --wasm "$BEACON_WASM" --source-account aegis-deployer --network testnet | tail -n 1)
-  VAULT_1_ID=$(stellar contract deploy --wasm "$VAULT_WASM" --source-account aegis-deployer --network testnet | tail -n 1)
-  VAULT_2_ID=$(stellar contract deploy --wasm "$VAULT_WASM" --source-account aegis-deployer --network testnet | tail -n 1)
-
-  stellar contract invoke --id "$BEACON_ID" --source-account aegis-deployer --network testnet -- \
-    init_beacon --admin "$ADMIN_ADDR" --initial_wasm_hash "$WASM_HASH" --min_timelock_ledgers 20
-  stellar contract invoke --id "$BEACON_ID" --source-account aegis-deployer --network testnet -- \
-    register_vault --vault "$VAULT_1_ID"
-  stellar contract invoke --id "$BEACON_ID" --source-account aegis-deployer --network testnet -- \
-    register_vault --vault "$VAULT_2_ID"
-fi
-
-echo "Admin      : $ADMIN_ADDR"
-echo "Recipient  : $RECIP_ADDR"
-echo "Token SAC  : $TOKEN_ID"
-echo "FleetBeacon: $BEACON_ID"
-echo "Vault #1   : $VAULT_1_ID"
-echo "Vault #2   : $VAULT_2_ID"
-
-TX_LOG="/tmp/aegis_tx_hashes.txt"
-: > "$TX_LOG"
-
-extract_tx_hash() {
-  grep -oE '[0-9a-f]{64}' | head -n 1 || true
-}
-
-run_and_record() {
-  local label="$1"
-  shift
-  echo "--- $label ---"
-  local out
-  out=$("$@" 2>&1)
-  echo "$out"
-  local tx
-  tx=$(echo "$out" | grep -E "Signing transaction:|explorer/testnet/tx/" | grep -oE '[0-9a-f]{64}' | head -n 1 || true)
-  if [[ -n "$tx" ]]; then
-    echo "$tx" >> "$TX_LOG"
-    echo "[CAPTURED TX] $label => $tx"
+require_cmd() {
+  if ! command -v "$1" >/dev/null 2>&1; then
+    echo "ERROR: Required tool '$1' not found in PATH." >&2
+    exit 1
   fi
 }
 
-echo "=== Initializing AegisVault #1 & #2 ==="
-ZERO_DIGEST="0000000000000000000000000000000000000000000000000000000000000000"
-KEYS_JSON=$(cargo run --quiet -p aegis-cli -- print-testnet-sign-payload --seed 7 --digest-hex "$ZERO_DIGEST")
-ED_PK=$(echo "$KEYS_JSON" | node -e "const fs=require('fs');console.log(JSON.parse(fs.readFileSync(0,'utf8')).ed25519_pk);")
-MLDSA_PK=$(echo "$KEYS_JSON" | node -e "const fs=require('fs');console.log(JSON.parse(fs.readFileSync(0,'utf8')).mldsa65_pk);")
+require_cmd stella
+require_cmd cargo
+require_cmd node
+require_cmd curl
+require_cmd git
 
-run_and_record "init_policy_v1" stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet -- \
-  init_policy --admin "$ADMIN_ADDR" --ed25519_pk "$ED_PK" --mldsa_alg 3 --mldsa_pk "$MLDSA_PK" \
-  --fleet_beacon "$BEACON_ID" --sunset_ts 1900000000 --timelock_ledgers 20
+echo "[1/9] Checking Protocol 30 RPC baseline..."
+VER_JSON=$(curl -sS -X POST "$RPC_URL" -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"getVersionInfo"}')
+LEDGER_JSON=$(curl -sS -X POST "$RPC_URL" -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":2,"method":"getLatestLedger"}')
 
-run_and_record "init_policy_v2" stellar contract invoke --id "$VAULT_2_ID" --source-account aegis-deployer --network testnet -- \
-  init_policy --admin "$ADMIN_ADDR" --ed25519_pk "$ED_PK" --mldsa_alg 3 --mldsa_pk "$MLDSA_PK" \
-  --fleet_beacon "$BEACON_ID" --sunset_ts 1900000000 --timelock_ledgers 20
+PROTO_VER=$(printf '%s' "$VER_JSON" | node -e 'const j=JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(j.result?.protocolVersion ?? 0)')
+DEPLOY_LEDGER=$(printf '%s' "$LEDGER_JSON" | node -e 'const j=JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(j.result?.sequence ?? 0)')
+if [[ "$PROTO_VER" != "30" ]]; then
+  echo "ERROR: Expected Protocol 30 on testnet RPC, got $PROTO_VER" >&2
+  exit 1
+fi
+echo "      Protocol $PROTO_VER confirmed at ledger $DEPLOY_LEDGER"
 
-run_and_record "advance_mode_hybrid_enforced" stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet -- \
-  advance_mode --target_mode 1
+echo "[2/9] Preparing deployer & recipient testnet accounts..."
+stellar keys generate aegis-deployer --network testnet --fund >/dev/null 2>&1 || true
+stellar keys generate aegis-recipient --network testnet --fund >/dev/null 2>&1 || true
+stellar keys fund aegis-deployer --network testnet >/dev/null 2>&1 || true
+stellar keys fund aegis-recipient --network testnet >/dev/null 2>&1 || true
 
-run_and_record "configure_bucket_101" stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet -- \
-  configure_bucket --mux_id 101 --max_per_tx 1000000 --epoch_cap 5000000
+ADMIN_ADDR=$(stellar keys address aegis-deployer)
+RECIPIENT_ADDR=$(stellar keys address aegis-recipient)
+echo "      Admin:     $ADMIN_ADDR"
+echo "      Recipient: $RECIPIENT_ADDR"
 
-run_and_record "configure_bucket_102" stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet -- \
-  configure_bucket --mux_id 102 --max_per_tx 500000 --epoch_cap 2000000
+echo "[3/9] Building AegisPQ contracts & channel_factory..."
+cd "$ROOT_DIR"
+stellar contract build >/dev/null
+cargo build --bin aegis-cli >/dev/null
+AEGIS_CLI="${CARGO_TARGET_DIR:-$ROOT_DIR/target}/debug/aegis-cli"
 
-run_and_record "mint_aegis_to_vault1" stellar contract invoke --id "$TOKEN_ID" --source-account aegis-deployer --network testnet -- \
-  mint --to "$VAULT_1_ID" --amount 10000000
+if [[ ! -d "$ONE_WAY_CHANNEL_DIR/.git" ]]; then
+  git clone --depth 1 https://github.com/stellar-experimental/one-way-channel.git "$ONE_WAY_CHANNEL_DIR"
+fi
+(cd "$ONE_WAY_CHANNEL_DIR" && stellar contract build >/dev/null)
 
-echo "=== Encoding CAP-84 W... Muxed Contract Addresses ==="
-VAULT_1_HEX=$(stellar strkey decode "$VAULT_1_ID" | node -e "const fs=require('fs');console.log(JSON.parse(fs.readFileSync(0,'utf8')).contract);")
-VAULT_2_HEX=$(stellar strkey decode "$VAULT_2_ID" | node -e "const fs=require('fs');console.log(JSON.parse(fs.readFileSync(0,'utf8')).contract);")
-MUXED_101=$(echo "{\"muxed_contract\":{\"contract_id\":\"$VAULT_1_HEX\",\"id\":101}}" | stellar strkey encode)
-MUXED_102=$(echo "{\"muxed_contract\":{\"contract_id\":\"$VAULT_1_HEX\",\"id\":102}}" | stellar strkey encode)
-MUXED_RECIP_W101=$(echo "{\"muxed_contract\":{\"contract_id\":\"$VAULT_2_HEX\",\"id\":101}}" | stellar strkey encode)
-echo "CAP-84 Bucket #101 (Vault1): $MUXED_101"
-echo "CAP-84 Bucket #102 (Vault1): $MUXED_102"
-echo "CAP-84 Spend Target (Vault2#101): $MUXED_RECIP_W101"
+VAULT_WASM="${CARGO_TARGET_DIR:-$ROOT_DIR/target}/wasm32v1-none/release/aegis_vault.wasm"
+BEACON_WASM="${CARGO_TARGET_DIR:-$ROOT_DIR/target}/wasm32v1-none/release/fleet_beacon.wasm"
+MOCK_ORACLE_WASM="${CARGO_TARGET_DIR:-$ROOT_DIR/target}/wasm32v1-none/release/mock_fault_oracle.wasm"
+FACTORY_WASM="$ONE_WAY_CHANNEL_DIR/target/wasm32v1-none/release/channel_factory.wasm"
 
-echo "=== Executing Live Hybrid Ed25519 + ML-DSA-65 Spend to CAP-84 W... Address ==="
-PAYLOAD_HASH="1111111111111111111111111111111111111111111111111111111111111111"
-DIGEST_HEX=$(stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=no -- \
-  compute_spend_digest --mux_id 101 --policy_epoch 2 --nonce 1 --payload_hash "$PAYLOAD_HASH" | tr -d '" \r\n')
-echo "Spend Digest: $DIGEST_HEX"
+for wf in "$VAULT_WASM" "$BEACON_WASM" "$MOCK_ORACLE_WASM" "$FACTORY_WASM"; do
+  if [[ ! -f "$wf" ]]; then
+    echo "ERROR: Missing compiled WASM artifact: $wf" >&2
+    exit 1
+  fi
+done
 
-SIGN_JSON=$(cargo run --quiet -p aegis-cli -- print-testnet-sign-payload --seed 7 --digest-hex "$DIGEST_HEX")
-ED_SIG=$(echo "$SIGN_JSON" | node -e "const fs=require('fs');console.log(JSON.parse(fs.readFileSync(0,'utf8')).ed25519_sig);")
-MLDSA_SIG=$(echo "$SIGN_JSON" | node -e "const fs=require('fs');console.log(JSON.parse(fs.readFileSync(0,'utf8')).mldsa65_sig);")
-
-cat > /tmp/hybrid_sig.json <<EOF
-{
-  "ed25519_sig": "$ED_SIG",
-  "mux_id": 101,
-  "nonce": 1,
-  "payload_hash": "$PAYLOAD_HASH",
-  "policy_epoch": 2,
-  "pq_alg": 3,
-  "pq_sig": "$MLDSA_SIG"
+TX_HASHES=()
+extract_tx_hash() {
+  local out="$1"
+  local h
+  h=$(echo "$out" | grep -oE '/tx/[0-9a-f]{64}' | head -n1 | sed 's|/tx/||' || true)
+  if [[ -z "$h" ]]; then
+    h=$(echo "$out" | grep -iE 'Signing|tx|hash|transaction' | grep -oE '[0-9a-f]{64}' | tail -n1 || true)
+  fi
+  if [[ -n "$h" ]]; then
+    TX_HASHES+=("$h")
+    echo "$h"
+  fi
 }
-EOF
 
-run_and_record "live_hybrid_execute_spend" stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --cost -- \
-  execute_spend --token "$TOKEN_ID" --recipient "$MUXED_RECIP_W101" --mux_id 101 --amount 250000 --sig-file-path /tmp/hybrid_sig.json
+echo "[4/9] Deploying ChannelFactory, MockFaultOracle, FleetBeacon, Vault #1, Vault #2, SAC..."
+CHANNEL_FACTORY_ID=$(stellar contract deploy --wasm "$FACTORY_WASM" --source-account aegis-deployer --network testnet)
+MOCK_FAULT_ORACLE_ID=$(stellar contract deploy --wasm "$MOCK_ORACLE_WASM" --source-account aegis-deployer --network testnet)
+FLEET_BEACON_ID=$(stellar contract deploy --wasm "$BEACON_WASM" --source-account aegis-deployer --network testnet)
+VAULT_1_ID=$(stellar contract deploy --wasm "$VAULT_WASM" --source-account aegis-deployer --network testnet)
+VAULT_2_ID=$(stellar contract deploy --wasm "$VAULT_WASM" --source-account aegis-deployer --network testnet)
 
-echo "=== Executing On-Chain Attack Rejection Audits & Fleet Governance Proofs ==="
-cat > /tmp/attack_ed_only.json <<EOF
-{
-  "ed25519_sig": "$ED_SIG",
-  "mux_id": 101,
-  "nonce": 999,
-  "payload_hash": "$PAYLOAD_HASH",
-  "policy_epoch": 2,
-  "pq_alg": 3,
-  "pq_sig": ""
+SAC_OUT=$(stellar contract asset deploy --asset "AEGISUSD:$ADMIN_ADDR" --source-account aegis-deployer --network testnet 2>&1 || true)
+TOKEN_ID=$(echo "$SAC_OUT" | grep -oE 'C[A-Z0-9]{55}' | tail -n1)
+if [[ -z "$TOKEN_ID" ]]; then
+  TOKEN_ID=$(stellar contract id asset --asset "AEGISUSD:$ADMIN_ADDR" --network testnet)
+fi
+
+echo "      ChannelFactory:  $CHANNEL_FACTORY_ID"
+echo "      MockFaultOracle: $MOCK_FAULT_ORACLE_ID"
+echo "      FleetBeacon:     $FLEET_BEACON_ID"
+echo "      Vault #1:        $VAULT_1_ID"
+echo "      Vault #2:        $VAULT_2_ID"
+echo "      SAC Token:       $TOKEN_ID"
+echo "      Testnet USDC:    $USDC_TOKEN_ID"
+
+echo "[5/9] Initializing FleetBeacon, MockFaultOracle, and Vaults #1/#2..."
+VAULT_WASM_HASH=$(sha256sum "$VAULT_WASM" | awk '{print $1}')
+ZERO_HASH="0000000000000000000000000000000000000000000000000000000000000000"
+SIG_JSON=$("$AEGIS_CLI" print-testnet-sign-payload --seed 7 --digest-hex "$ZERO_HASH")
+ED_PK=$(node -e 'console.log(JSON.parse(process.argv[1]).ed25519_pk)' "$SIG_JSON")
+MLDSA_PK=$(node -e 'console.log(JSON.parse(process.argv[1]).mldsa65_pk)' "$SIG_JSON")
+
+SESS77_JSON=$("$AEGIS_CLI" print-testnet-sign-payload --seed 77 --digest-hex "$ZERO_HASH")
+SESS77_PK=$(node -e 'console.log(JSON.parse(process.argv[1]).ed25519_pk)' "$SESS77_JSON")
+
+SESS99_JSON=$("$AEGIS_CLI" print-testnet-sign-payload --seed 99 --digest-hex "$ZERO_HASH")
+COMMITMENT_PK=$(node -e 'console.log(JSON.parse(process.argv[1]).ed25519_pk)' "$SESS99_JSON")
+
+NOW_TS=$(date +%s)
+extract_tx_hash "$(stellar contract invoke --id "$MOCK_FAULT_ORACLE_ID" --source-account aegis-deployer --network testnet --send=yes -- init --admin "$ADMIN_ADDR" --price_e8 91000000 --timestamp "$NOW_TS" 2>&1)" >/dev/null
+extract_tx_hash "$(stellar contract invoke --id "$FLEET_BEACON_ID" --source-account aegis-deployer --network testnet --send=yes -- init_beacon --admin "$ADMIN_ADDR" --initial_wasm_hash "$VAULT_WASM_HASH" --min_timelock_ledgers 5 2>&1)" >/dev/null
+
+for vid in "$VAULT_1_ID" "$VAULT_2_ID"; do
+  extract_tx_hash "$(stellar contract invoke --id "$vid" --source-account aegis-deployer --network testnet --send=yes -- init_policy --admin "$ADMIN_ADDR" --ed25519_pk "$ED_PK" --mldsa_alg 3 --mldsa_pk "$MLDSA_PK" --fleet_beacon "$FLEET_BEACON_ID" --sunset_ts 1900000000 --timelock_ledgers 20 2>&1)" >/dev/null
+  extract_tx_hash "$(stellar contract invoke --id "$FLEET_BEACON_ID" --source-account aegis-deployer --network testnet --send=yes -- register_vault --vault "$vid" 2>&1)" >/dev/null
+done
+
+echo "[6/9] Funding Vault #1 with USDC / SAC and configuring Buckets 101/102/103 + Oracles..."
+extract_tx_hash "$(stellar contract invoke --id "$TOKEN_ID" --source-account aegis-deployer --network testnet --send=yes -- mint --to "$VAULT_1_ID" --amount 100000000 2>&1)" >/dev/null
+
+USDC_BAL=$(stellar contract invoke --id "$USDC_TOKEN_ID" --source-account aegis-deployer --network testnet --send=no -- balance --id "$ADMIN_ADDR" | tr -d '"\r\n ')
+if [[ "${USDC_BAL:-0}" -gt 25000000 ]]; then
+  extract_tx_hash "$(stellar contract invoke --id "$USDC_TOKEN_ID" --source-account aegis-deployer --network testnet --send=yes -- transfer --from "$ADMIN_ADDR" --to "$VAULT_1_ID" --amount 25000000 2>&1)" >/dev/null
+else
+  echo "      [WARN] Deployer Testnet USDC balance ($USDC_BAL) < 25000000; fund aegis-deployer with Circle Testnet USDC faucet before live CCTP/MPP."
+fi
+
+extract_tx_hash "$(stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- configure_bucket --mux_id 101 --max_per_tx 5000000 --epoch_cap 10000000 2>&1)" >/dev/null
+extract_tx_hash "$(stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- configure_bucket --mux_id 102 --max_per_tx 2000000 --epoch_cap 10000000 2>&1)" >/dev/null
+extract_tx_hash "$(stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- configure_bucket --mux_id 103 --max_per_tx 20000000 --epoch_cap 50000000 2>&1)" >/dev/null
+extract_tx_hash "$(stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- configure_channel_policy --token "$USDC_TOKEN_ID" --channel_factory "$CHANNEL_FACTORY_ID" --budget_ceiling 50000000 --refund_waiting_period 12 2>&1)" >/dev/null
+extract_tx_hash "$(stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- enroll_session_key --mux_id 102 --pubkey "$SESS77_PK" --valid_until_ledger $((DEPLOY_LEDGER + 100000)) 2>&1)" >/dev/null
+
+CC_POLICY="{\"allowed_domains\":[0,6],\"allowed_recipients\":[\"0000000000000000000000001111111111111111111111111111111111111111\"],\"cctp_forwarder\":\"$CCTP_FORWARDER_ID\",\"cctp_messenger\":\"$CCTP_MESSENGER_ID\",\"lz_endpoint\":null,\"max_per_tx\":\"2000000\",\"pq_escalation_threshold\":\"500000\",\"rolling_window_cap\":\"5000000\",\"rolling_window_ledgers\":720}"
+extract_tx_hash "$(stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- configure_cross_chain --mux_id 102 --policy "$CC_POLICY" 2>&1)" >/dev/null
+
+ORACLE_LIVE="{\"enabled\":true,\"max_bps_spread\":150,\"max_staleness_secs\":172800,\"primary\":{\"asset_symbol\":\"USDC\",\"contract\":\"$REFLECTOR_ORACLE_ID\",\"decimals\":14,\"feed_id\":\"$ZERO_HASH\",\"kind\":1},\"secondary\":{\"asset_symbol\":\"USDC\",\"contract\":\"$CHAINLINK_ORACLE_ID\",\"decimals\":8,\"feed_id\":\"$CHAINLINK_USDC_FEED_ID\",\"kind\":2}}"
+extract_tx_hash "$(stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- configure_oracle_guard --policy "$ORACLE_LIVE" 2>&1)" >/dev/null
+
+ORACLE_FAULT="{\"enabled\":true,\"max_bps_spread\":150,\"max_staleness_secs\":172800,\"primary\":{\"asset_symbol\":\"USDC\",\"contract\":\"$REFLECTOR_ORACLE_ID\",\"decimals\":14,\"feed_id\":\"$ZERO_HASH\",\"kind\":1},\"secondary\":{\"asset_symbol\":\"USDC\",\"contract\":\"$MOCK_FAULT_ORACLE_ID\",\"decimals\":8,\"feed_id\":\"$ZERO_HASH\",\"kind\":3}}"
+extract_tx_hash "$(stellar contract invoke --id "$VAULT_2_ID" --source-account aegis-deployer --network testnet --send=yes -- configure_oracle_guard --policy "$ORACLE_FAULT" 2>&1)" >/dev/null
+
+echo "[7/9] Computing CAP-84 muxed addresses (W101 / W102 / W103)..."
+MUXED_OUTPUT=$(node -e '
+const sdk = require(process.argv[1]);
+function toMuxed(contractId, id) {
+  if (typeof sdk.StrKey.encodeMuxedContract === "function") {
+    const raw = sdk.StrKey.decodeContract(contractId);
+    const idBuf = Buffer.alloc(8);
+    idBuf.writeBigUInt64BE(BigInt(id));
+    return sdk.StrKey.encodeMuxedContract(Buffer.concat([raw, idBuf]));
+  }
+  const mux = new sdk.MuxedAccount(new sdk.Account(sdk.StrKey.encodeEd25519PublicKey(sdk.StrKey.decodeContract(contractId)), "0"), String(id));
+  return mux.accountId();
 }
-EOF
-run_and_record "attack_a_ed25519_only_deny" stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet -- \
-  audit_rejected_attempt --mux_id 101 --sig-file-path /tmp/attack_ed_only.json
+console.log(JSON.stringify({
+  w101: toMuxed(process.argv[2], 101),
+  w102: toMuxed(process.argv[2], 102),
+  w103: toMuxed(process.argv[2], 103),
+  v2_w101: toMuxed(process.argv[3], 101)
+}));
+' "$ROOT_DIR/apps/mpp-proxy/node_modules/@stellar/stellar-sdk" "$VAULT_1_ID" "$VAULT_2_ID" 2>/dev/null || echo '{"w101":"","w102":"","w103":"","v2_w101":""}')
 
-run_and_record "attack_b_mux_mismatch_deny" stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet -- \
-  audit_rejected_attempt --mux_id 102 --sig-file-path /tmp/hybrid_sig.json
+MUXED_101=$(node -e 'console.log(JSON.parse(process.argv[1]).w101)' "$MUXED_OUTPUT")
+MUXED_102=$(node -e 'console.log(JSON.parse(process.argv[1]).w102)' "$MUXED_OUTPUT")
+MUXED_103=$(node -e 'console.log(JSON.parse(process.argv[1]).w103)' "$MUXED_OUTPUT")
+MUXED_V2_101=$(node -e 'console.log(JSON.parse(process.argv[1]).v2_w101)' "$MUXED_OUTPUT")
 
-cat > /tmp/attack_slh_stub.json <<EOF
-{
-  "ed25519_sig": "$ED_SIG",
-  "mux_id": 101,
-  "nonce": 1001,
-  "payload_hash": "$PAYLOAD_HASH",
-  "policy_epoch": 2,
-  "pq_alg": 5,
-  "pq_sig": "00112233"
-}
-EOF
-run_and_record "slh_dsa_stub_deny" stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet -- \
-  audit_rejected_attempt --mux_id 101 --sig-file-path /tmp/attack_slh_stub.json
+echo "[8/9] Executing smoke probes (Dual-Oracle + Fault Circuit-Breaker)..."
+extract_tx_hash "$(stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- probe_oracle_guard 2>&1)" >/dev/null
+extract_tx_hash "$(stellar contract invoke --id "$VAULT_2_ID" --source-account aegis-deployer --network testnet --send=yes -- probe_oracle_guard 2>&1)" >/dev/null
 
-run_and_record "freeze_bucket_102" stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet -- \
-  freeze_bucket --mux_id 102 --reason_code 99
-
-run_and_record "queue_fleet_upgrade" stellar contract invoke --id "$BEACON_ID" --source-account aegis-deployer --network testnet -- \
-  queue_fleet_upgrade --new_wasm_hash "$WASM_HASH" --delay_ledgers 20
-
-run_and_record "veto_vault_2" stellar contract invoke --id "$BEACON_ID" --source-account aegis-deployer --network testnet -- \
-  veto_or_pin_vault --vault "$VAULT_2_ID" --veto_version 2 --pin_wasm_hash "\"$WASM_HASH\""
-
-run_and_record "publish_cap85_ext_ref" stellar contract invoke --id "$BEACON_ID" --source-account aegis-deployer --network testnet -- \
-  publish_shared_executable_ref --tag '"aegis_v1"' --wasm_hash "$WASM_HASH" || true
-
-mkdir -p deployments
-TX_ARRAY_JSON=$(node -e "const fs=require('fs');const lines=fs.readFileSync('/tmp/aegis_tx_hashes.txt','utf8').trim().split(/\r?\n/).filter(Boolean);console.log(JSON.stringify(lines));")
-
-cat > deployments/testnet.json <<EOF
+echo "[9/9] Writing $OUT_JSON..."
+TX_JSON=$(node -e 'console.log(JSON.stringify(process.argv.slice(1)))' "${TX_HASHES[@]}")
+cat > "$OUT_JSON" <<EOF
 {
   "network": "testnet",
   "rpc_url": "$RPC_URL",
-  "deploy_ledger": $START_LEDGER,
+  "deploy_ledger": $DEPLOY_LEDGER,
   "admin_address": "$ADMIN_ADDR",
-  "recipient_address": "$RECIP_ADDR",
-  "fleet_beacon_id": "$BEACON_ID",
+  "recipient_address": "$RECIPIENT_ADDR",
+  "fleet_beacon_id": "$FLEET_BEACON_ID",
   "vault_1_id": "$VAULT_1_ID",
   "vault_2_id": "$VAULT_2_ID",
   "token_id": "$TOKEN_ID",
+  "usdc_token_id": "$USDC_TOKEN_ID",
+  "channel_factory_id": "$CHANNEL_FACTORY_ID",
+  "mpp_channel_id": null,
+  "mpp_close_tx_hash": null,
+  "cctp_messenger_id": "$CCTP_MESSENGER_ID",
+  "cctp_forwarder_id": "$CCTP_FORWARDER_ID",
+  "cctp_burn_tx_hash": null,
+  "cctp_evm_mint_tx_hash": null,
+  "cctp_forward_tx_hash": null,
+  "reflector_oracle_id": "$REFLECTOR_ORACLE_ID",
+  "chainlink_oracle_id": "$CHAINLINK_ORACLE_ID",
+  "mock_fault_oracle_id": "$MOCK_FAULT_ORACLE_ID",
+  "lz_endpoint_status": "INTERFACE_STUB_ONLY (ERR_RAIL_STUB_ONLY=22; Stellar Testnet EID 40600 endpoint unverified)",
   "muxed_bucket_101": "$MUXED_101",
   "muxed_bucket_102": "$MUXED_102",
-  "muxed_spend_target_w101": "$MUXED_RECIP_W101",
-  "tx_hashes": $TX_ARRAY_JSON
+  "muxed_bucket_103": "$MUXED_103",
+  "muxed_spend_target_w101": "$MUXED_V2_101",
+  "tx_hashes": $TX_JSON
 }
 EOF
 
-echo "=== Completed Live Testnet Proofs -> deployments/testnet.json ==="
-cat deployments/testnet.json
+echo "[DONE] Base deployment ready. Next run ./scripts/judge-demo.sh --testnet to execute live MPP + CCTP + Oracle verification."

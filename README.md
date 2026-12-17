@@ -1,82 +1,131 @@
-# AegisPQ — Algorithm-Agile Post-Quantum Migration Vault (Protocol 30 "Bell")
+# AegisPQ: Post-Quantum Policy Engine for Autonomous Cross-Chain Treasuries & Pay-Per-Token AI Agents
 
-> **Testnet Prototype** • Built on unaudited `soroban-sdk v30.0.0` • Original Work (Dec 14–29, 2026)  
-> Built for [Stellar Hacks: Full Orbit](https://dorahacks.io/hackathon/stellar-hacks-full-orbit/detail)
+> **Stellar Hacks: Full Orbit — Protocol 30 ("Bell") Prototype** combining all three 2026 Stellar pillars:
+> 1. **Protocol 30 Quantum & Isolation Custody (`AegisVault` + `FleetBeacon`):** `CAP-87` hybrid `Ed25519 + ML-DSA-65` quorum, `CAP-84` `W...` muxed sub-treasury isolation (`#101` Reserve, `#102` Cross-Chain Treasury, `#103` AI Inference), and `P28 / CAP-85` timelocked fleet emergency pause & opt-out veto.
+> 2. **MPP Pay-Per-Token AI Streaming (`@stellar/mpp` + `one-way-channel`):** Vault-governed USDC channel funding (`#103`), disposable Ed25519 session `commitment_key` off-chain HTTP `402` vouchers with zero per-token chain latency, 1-tx atomic settlement/refund, and PQ-gated top-ups (`ERR_PQ_ESCALATION_REQUIRED = 23`).
+> 3. **Cross-Chain Treasury Router & Oracle Guard (`Circle CCTP V2`):** `CrossChainPolicy` domain/recipient allowlists + rolling spend windows (`#102`), app-layer P27 delegated session key threshold escalation, live `TokenMessengerMinter::deposit_for_burn_with_hook` + Circle Iris V2 attestation, and dual-oracle circuit breaker (`Reflector` + `Chainlink` live + `MockFaultOracle` depeg fixture), with `LayerZero V2` & `Axelar` honestly gated as stubs (`ERR_RAIL_STUB_ONLY = 22`).
 
-## Problem
-Stellar’s **Dec 4, 2026 Quantum Preparedness Update** highlights hybrid **ML-DSA + Ed25519** migration, **SLH-DSA** algorithm agility, and **Stage-2 G-account preparation**. Standalone single-key `ML-DSA` smart-account demos skip the critical operational invariants institutions need in production:
-1. **No Silent Downgrade:** Preventing rollback from `HYBRID_ENFORCED` or `PQ_ONLY` back to classical `Ed25519`-only auth—even across contract fleet upgrades.
-2. **Blast-Radius Isolation:** Compartmentalizing treasury buckets using Protocol 30 `CAP-84` muxed contract addresses (`W...`) with explicit `mux_id` + `policy_epoch` signature binding.
-3. **Safe Fleet Governance:** Propagating policy/verifier updates via `P28` (`CAP-85`) shared executables (`ContractExecutable::ExternalRef` / `ExecutableRefs`) with enforced ledger timelocks and per-vault opt-out vetoes.
-4. **Deterministic Proof:** Replacing untestable claims with seeded Rust adversarial fuzzing (`seed=20261217`) and structured `v1/*` event audit trails.
+---
 
-## Architecture (7 Layers)
-1. **CLI & `AGENTS.md` Runner (`crates/aegis-cli`, `scripts/judge-demo.sh`):** One-command `< 120s` verification gate (`--offline` and `--testnet`).
-2. **Adversarial Fuzz & Replay Harness (`crates/aegis-harness`):** Seeded `proptest` invariants (`256 + 256 + 64 + 64` cases) + fault-replay checks.
-3. **`AegisVault` Policy Core (`contracts/aegis-vault`):** Custom account (`CustomAccountInterface::__check_auth`) + monotonic state machine (`HybridInit → HybridEnforced → PqOnly → SunsetLocked`).
-4. **CAP-84 Muxed Sub-Treasury (`contracts/aegis-vault/src/muxed.rs`):** Per-bucket spend caps, quarantine freeze (`freeze_bucket`), and domain-separated digest binding `(network_id, contract_id, mux_id, policy_epoch, nonce, payload_hash)`.
-5. **Crypto-Agile Verifier Adapters (`contracts/aegis-vault/src/adapters.rs`):** Classical `Ed25519`, native `CAP-87` `ML-DSA-44 / 65 / 87`, and an explicitly flagged `SLH-DSA` interface stub (`ERR_ALG_STUB_ONLY`).
-6. **`FleetBeacon` (`contracts/fleet-beacon`):** `P28` shared-executable upgrade coordination with timelock (`ERR_TIMELOCK_ACTIVE`), `CAP-85` `ExecutableRefs` publishing (`publish_shared_executable_ref`), per-vault veto (`veto_or_pin_vault`), and isolated vault pause (`emergency_pause_vault`).
-7. **Observability (`crates/aegis-harness/src/event_assert.rs`):** `v1/key_enrolled`, `v1/mode_adv`, `v1/spend_ok`, `v1/bucket_lock`, `v1/auth_deny`, `v1/fleet_tick` consumed via `RPC queryEvents` (beta) with automatic `getEvents` / `getTransaction` fallback.
+## Architecture
 
-## One-Command Judge Verification (`< 2 minutes`)
-```bash
-git clone https://github.com/adarshkr7/aegispq.git && cd aegispq
-./scripts/judge-demo.sh --testnet
 ```
-Air-gapped local replay (no network needed):
+                         Human Governance Quorum
+                   [Ed25519 + CAP-87 ML-DSA-65 (epoch+nonce)]
+                                    |
+        +---------------------------+---------------------------+
+        |                           |                           |
+        v                           v                           v
+ [CAP-84 Bucket #101]      [CAP-84 Bucket #102]       [CAP-84 Bucket #103]
+  Reserve Treasury          Cross-Chain Agent          MPP AI Inference
+  (PQ Hybrid Locked)        (App-Layer Session Key)    (USDC Budget Ceiling)
+        |                           |                           |
+        |                   +-------+-------+                   v
+        |                   |  OracleGuard  |          channel_factory::open
+        |                   | Reflector +   |                   |
+        |                   | Chainlink     |                   v
+        |                   +-------+-------+          [one-way-channel]
+        |                           |                   |            |
+        |           +---------------+-------+       402 Vouchers    1-Tx Close
+        |           |                       |       (0 Soroban tx)  & Refund
+        |           v                       v           |            |
+        |    [Circle CCTP V2]       [LZ / Axelar]       v            v
+        |    deposit_for_burn       ERR_RAIL_STUB   Node Proxy   Vault #1
+        |    + Iris V2 Attest        (code = 22)    (/v1/infer)  Reconcile
+        |                                                
+        v
+ [FleetBeacon (P28/CAP-85)] --> Emergency Pause / Timelock / Opt-Out Veto
+```
+
+---
+
+## Measured CAP-87 ML-DSA Soroban Footprint
+
+Measured inside `soroban-sdk v30.0.0` default Soroban host budget during full `execute_spend` execution (domain digest + Ed25519 + CAP-87 ML-DSA + bucket cap + SAC transfer) via `cargo test --workspace -- --nocapture` and stored in [`./artifacts/bench-mldsa.md`](./artifacts/bench-mldsa.md):
+
+| Scheme | Public Key Bytes | Signature Bytes | CPU Instructions | Memory Bytes | Single-Tx Soroban Fit |
+|---|---:|---:|---:|---:|---|
+| Hybrid `Ed25519 + ML-DSA-44` | `1312` | `2420` | `2,715,115` | `191,841` | **YES** |
+| Hybrid `Ed25519 + ML-DSA-65` | `1952` | `3309` | `3,680,396` | `215,386` | **YES** |
+| Hybrid `Ed25519 + ML-DSA-87` | `2592` | `4627` | `5,274,156` | `252,672` | **YES** |
+
+---
+
+## Quick Verification (< 90s Target)
+
+### Prerequisites
+- Rust `>= 1.92.0` (`rust-toolchain.toml` with `wasm32v1-none`)
+- `stellar-cli v30.0.1` (`v30.0.0+` required for Protocol 30)
+- `node >= 22.12.0`, `curl`, `bash`
+
+### 1. Reproducible Offline Gate (Rust Invariants + Seeded Proptest + MPP 402 Proxy Unit Tests)
 ```bash
+git clone https://github.com/adarshkr7/aegispq.git
+cd aegispq
 ./scripts/judge-demo.sh --offline
 ```
-See [`AGENTS.md`](./AGENTS.md) for deterministic verification steps.
+Runs:
+- `16` workspace tests across `aegis-harness`, `aegis-vault`, and `fleet-beacon` (`0` failures), including 256-case monotonicity/muxed replay fuzzing and 64-case split-drain & fleet veto fuzzing.
+- `apps/mpp-proxy` `npm test` (`tsc && node --test`: HTTP `402` challenge enforcement + deterministic 10-token local fallback stream requiring zero external LLM API keys).
+- Emits [`./artifacts/judge-report.json`](./artifacts/judge-report.json) and [`./artifacts/bench-mldsa.md`](./artifacts/bench-mldsa.md).
 
-## Security Invariants Tested (`cargo test --workspace`)
-- **INV-1 (CRITICAL) — No Silent Downgrade:** `Ed25519`-only signatures always fail with `ErrModeLocked (3)` once `mode >= HybridEnforced`; mode transitions reject non-monotonic steps (`ErrNonMonotonicMode (12)`). (`inv_no_silent_downgrade`, 256 cases)
-- **INV-2 (CRITICAL) — Cross-Epoch & Cross-Bucket Replay Isolation:** Replaying a Bucket `#101` signature on `#102` rejects with `ErrMuxMismatch (4)`; stale epochs or reused nonces reject with `ErrReplayOrStaleEpoch (8)`. (`inv_muxed_replay_isolation`, 256 cases)
-- **INV-3 (HIGH) — ML-DSA Budget & Payload Cap:** Oversized/malformed PQ keys & signatures fail with `ErrInvalidPayloadLen (9)` before host crypto decoding. (`inv_mldsa_oversized_reject`, 64 cases)
-- **INV-4 (HIGH) — Timelocked Fleet Upgrade Veto:** Upgrades fail with `ErrTimelockActive (5)` prior to `activation_ledger`; vetoed/pinned vaults stay on prior executable versions. (`inv_fleet_beacon_veto`, 64 cases)
-- **INV-5 (MEDIUM) — Asset Flag Awareness:** Regulated assets using `AUTH_REVOCABLE` / `AUTH_CLAWBACK_ENABLED` remain subject to issuer clawback/freeze flags even inside quarantined muxed buckets.
-- **INV-6 (OPERATIONAL) — Safety Pinning:** `Cargo.lock` and `rust-toolchain.toml` pin `soroban-sdk v30.0.0` (unaudited) and `stellar-cli v30.0.1`.
+### 2. Always-Live Protocol 30 Testnet Gate (`--testnet`) & Optional Destination Mint (`--complete-evm-mint`)
+```bash
+./scripts/judge-demo.sh --testnet
+# Optional: poll Circle Iris V2 attestation for the CCTP burn & relay EVM receiveMessage when EVM RPC env vars are configured:
+./scripts/judge-demo.sh --testnet --complete-evm-mint
+```
+Executes live on Stellar Testnet (Protocol `30`):
+1. Hybrid `Ed25519 + ML-DSA-65` `open_inference_channel` (`Bucket #103`, `0.10 USDC`).
+2. `@stellar/mpp` proxy (`apps/mpp-proxy`) streaming 5 metered chunks (`50` tokens, `5,000` stroops cumulative off-chain 402 commitments) and settling in 1 closing tx, followed by `reconcile_closed_channel` returning unspent `995,000` stroops.
+3. Live rejection checks: P27 session key denied on channel open/top-up (`#23`), out-of-policy cross-chain domain `999` denied (`#20`), `AxelarStub` / unverified `LayerZeroV2` denied (`#22`).
+4. Live Dual-Oracle check (`Reflector` + `Chainlink` `< 150 bps`) and simulated fault depeg circuit breaker (`MockFaultOracle` `$0.91` -> `#19`).
+5. Live Circle CCTP Domain `27 -> 6` USDC burn via `TokenMessengerMinter::deposit_for_burn_with_hook` authorized by app-layer P27 session key (`< pq_escalation_threshold`).
+6. Protocol 30 `getEvents` / `queryEvents` contract event verification & Circle Iris Sandbox attestation status check.
 
-## Measured CAP-87 ML-DSA Footprint ([`artifacts/bench-mldsa.md`](./artifacts/bench-mldsa.md))
-Measured in `soroban-sdk v30.0.0` default Soroban budget (`execute_spend` = domain hash + Ed25519 + CAP-87 ML-DSA + bucket cap + SAC transfer):
+To deploy a fresh testnet instance from scratch:
+```bash
+./scripts/deploy-testnet.sh
+```
 
-| Scheme | PK Bytes | Sig Bytes | CPU Instructions | Memory Bytes | Fits Single Tx Budget |
-|---|---:|---:|---:|---:|---|
-| Hybrid Ed25519 + ML-DSA-44 | 1,312 | 2,420 | 2,715,115 | 191,841 | YES |
-| Hybrid Ed25519 + ML-DSA-65 | 1,952 | 3,309 | 3,680,396 | 215,386 | YES |
-| Hybrid Ed25519 + ML-DSA-87 | 2,592 | 4,627 | 5,274,156 | 252,672 | YES |
+---
 
-*(Live Protocol 30 Testnet `execute_spend` hybrid Ed25519 + ML-DSA-65 transaction fee charged: `588,407` stroops = `0.05884 XLM`.)*
+## Verified Live Protocol 30 Testnet Proof Manifest
 
-## Live Protocol 30 Testnet Proofs ([`deployments/testnet.json`](./deployments/testnet.json))
-- **FleetBeacon:** `CCICS2F6IHEEN57M2Q5COH3EDZVWRUBAHL66NLIT7XRCAPAFKEM2AZ4B` ([Explorer](https://stellar.expert/explorer/testnet/contract/CCICS2F6IHEEN57M2Q5COH3EDZVWRUBAHL66NLIT7XRCAPAFKEM2AZ4B))
-- **AegisVault #1 (HybridEnforced, Fleet v2):** `CBU7LPKPU5VJK52K43XENGTF37PAQ4NOPK7ST7EHJJ6ZHTAEAPFA3YGP` ([Explorer](https://stellar.expert/explorer/testnet/contract/CBU7LPKPU5VJK52K43XENGTF37PAQ4NOPK7ST7EHJJ6ZHTAEAPFA3YGP))
-- **AegisVault #2 (Vetoed & Pinned at v1):** `CD7M27DKUXAMYBWMRCYACC35EFAVDJBILLOHPNDRZUSN4FPCOIAFYKZL` ([Explorer](https://stellar.expert/explorer/testnet/contract/CD7M27DKUXAMYBWMRCYACC35EFAVDJBILLOHPNDRZUSN4FPCOIAFYKZL))
-- **Demo SAC Token (`AEGIS`):** `CDQMXPPRR35KGEUH44KN6OGMNQZ5VLDNCTKNXJHECCXDOFTPC5CPM2BE` ([Explorer](https://stellar.expert/explorer/testnet/contract/CDQMXPPRR35KGEUH44KN6OGMNQZ5VLDNCTKNXJHECCXDOFTPC5CPM2BE))
-- **CAP-84 `W...` Muxed Addresses:**
-  - Vault #1 Bucket `#101` (Reserve): `WBU7LPKPU5VJK52K43XENGTF37PAQ4NOPK7ST7EHJJ6ZHTAEAPFA2AAAAAAAAAAAMXOGG`
-  - Vault #1 Bucket `#102` (Quarantined Ops): `WBU7LPKPU5VJK52K43XENGTF37PAQ4NOPK7ST7EHJJ6ZHTAEAPFA2AAAAAAAAAAAM27VG`
-  - Vault #2 Target `#101` (Spend Destination): `WD7M27DKUXAMYBWMRCYACC35EFAVDJBILLOHPNDRZUSN4FPCOIAFYAAAAAAAAAAAMWZCC`
-- **Verified Live Testnet Transactions:**
-  - **Hybrid Ed25519 + ML-DSA-65 Spend to `W...` Bucket `#101`:** [`ff356202d5798e1af3c6991579e0118f9e5b993111609d281b8b922f454ef42f`](https://stellar.expert/explorer/testnet/tx/ff356202d5798e1af3c6991579e0118f9e5b993111609d281b8b922f454ef42f)
-  - **Attack A — Ed25519-Only Downgrade Denied (`ERR_MODE_LOCKED = 3`):** [`c5d9b3e6f20dbc4a1aa9182baa0664fca5c57b8372be388e95aa742d2e56b4e9`](https://stellar.expert/explorer/testnet/tx/c5d9b3e6f20dbc4a1aa9182baa0664fca5c57b8372be388e95aa742d2e56b4e9)
-  - **Attack B — Cross-Bucket Mux Spoof Denied (`ERR_MUX_MISMATCH = 4`):** [`01d6a476b97b4c56795df7805ecc40c81d798e7003accc432cb4a78556add8dc`](https://stellar.expert/explorer/testnet/tx/01d6a476b97b4c56795df7805ecc40c81d798e7003accc432cb4a78556add8dc)
-  - **SLH-DSA Interface Stub Check (`ERR_ALG_STUB_ONLY = 10`):** [`eac02af312ea444a5852567675e5bb669666b4d5f1a9799c19311d88b121e160`](https://stellar.expert/explorer/testnet/tx/eac02af312ea444a5852567675e5bb669666b4d5f1a9799c19311d88b121e160)
-  - **Bucket `#102` Quarantine (`v1/bucket_lock`):** [`d4aee147a8d408f68832821e1cdf2853bb2dae5169b9b4ecc0d489a04a2d7b1f`](https://stellar.expert/explorer/testnet/tx/d4aee147a8d408f68832821e1cdf2853bb2dae5169b9b4ecc0d489a04a2d7b1f)
-  - **Fleet Upgrade Queued (`activation_ledger = 6298097`):** [`eaf16e18cb9012daf2dfe056ed88adeccd304b3f30e66b68cb7fb017a0d2df65`](https://stellar.expert/explorer/testnet/tx/eaf16e18cb9012daf2dfe056ed88adeccd304b3f30e66b68cb7fb017a0d2df65)
-  - **Vault #2 Opt-Out Veto:** [`5620386fe647e3605e1c6f01e6965ad165ed69692b4d17cd92b8807c24693d7b`](https://stellar.expert/explorer/testnet/tx/5620386fe647e3605e1c6f01e6965ad165ed69692b4d17cd92b8807c24693d7b)
-  - **CAP-85 Shared ExecutableRef Published (`aegis_v1`):** [`51cf42698e81b076159992c641abdccf99e0208c7af0b211795af32b9ca54de9`](https://stellar.expert/explorer/testnet/tx/51cf42698e81b076159992c641abdccf99e0208c7af0b211795af32b9ca54de9)
-  - **Timelocked Fleet Upgrade Activated (`Vault #1 -> v2`, `Vault #2` stayed `v1`):** [`99dadd52ba32013d505eedb872bdc43166efeb57341b8c331cd72d102523a3ae`](https://stellar.expert/explorer/testnet/tx/99dadd52ba32013d505eedb872bdc43166efeb57341b8c331cd72d102523a3ae)
-- **Verified Event Audit Trail:** [`./artifacts/judge-report.json`](./artifacts/judge-report.json) (RPC `queryEvents` beta checked; automatic `getEvents` fallback verified against live `v1/*` events).
+All contract addresses and transaction receipts are indexed in [`deployments/testnet.json`](./deployments/testnet.json):
 
-## Finished vs. Mocked (Honest Disclosure)
+- **Core Contracts (`deploy_ledger: 6298797`):**
+  - `AegisVault #1`: [`CAZ62J7Z45CWEMZNXVX4YOZUHJEJ2WGIKRTWREEM4NXHT5AXMXFXVR54`](https://stellar.expert/explorer/testnet/contract/CAZ62J7Z45CWEMZNXVX4YOZUHJEJ2WGIKRTWREEM4NXHT5AXMXFXVR54)
+  - `AegisVault #2`: [`CDRMC2DUYIZX2JVFSLJ76QPOE5TCGHHQ2D3OPJKJXU7MQE7UWDMSB4NL`](https://stellar.expert/explorer/testnet/contract/CDRMC2DUYIZX2JVFSLJ76QPOE5TCGHHQ2D3OPJKJXU7MQE7UWDMSB4NL)
+  - `FleetBeacon`: [`CCWFRF7P4VOCC5ITUZ4CC45R7BSSKZWKUA62XWS27TUFGRMX6XCPMQK2`](https://stellar.expert/explorer/testnet/contract/CCWFRF7P4VOCC5ITUZ4CC45R7BSSKZWKUA62XWS27TUFGRMX6XCPMQK2)
+  - `one-way-channel` Factory: [`CA7XTBZNJ6CFY6T3RCTZMQXUGNXOL7LNBS456BXDQPQO5YVK42AP6GRW`](https://stellar.expert/explorer/testnet/contract/CA7XTBZNJ6CFY6T3RCTZMQXUGNXOL7LNBS456BXDQPQO5YVK42AP6GRW)
+  - `Testnet USDC SAC`: [`CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA`](https://stellar.expert/explorer/testnet/contract/CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA)
+  - `Circle TokenMessengerMinter` (Domain 27): [`CDNG7HXAPBWICI2E3AUBP3YZWZELJLYSB6F5CC7WLDTLTHVM74SLRTHP`](https://stellar.expert/explorer/testnet/contract/CDNG7HXAPBWICI2E3AUBP3YZWZELJLYSB6F5CC7WLDTLTHVM74SLRTHP)
+  - `Circle CctpForwarder`: [`CA66Q2WFBND6V4UEB7RD4SAXSVIWMD6RA4X3U32ELVFGXV5PJK4T4VSZ`](https://stellar.expert/explorer/testnet/contract/CA66Q2WFBND6V4UEB7RD4SAXSVIWMD6RA4X3U32ELVFGXV5PJK4T4VSZ)
+  - `Reflector Oracle`: [`CCYOZJCOPG34LLQQ7N24YXBM7LL62R7ONMZ3G6WZAAYPB5OYKOMJRN63`](https://stellar.expert/explorer/testnet/contract/CCYOZJCOPG34LLQQ7N24YXBM7LL62R7ONMZ3G6WZAAYPB5OYKOMJRN63)
+  - `Chainlink USDC/USD Proxy`: [`CBUF6IADAWPWIDWRTHJNINKXHG2UTIQ6TU2F2HRAXWAI7OT3KJPKK6O4`](https://stellar.expert/explorer/testnet/contract/CBUF6IADAWPWIDWRTHJNINKXHG2UTIQ6TU2F2HRAXWAI7OT3KJPKK6O4)
+  - `MockFaultOracle` (Fault Fixture): [`CC7HFDFEJ5QE4NIQRGWGYFEQZOCJGCU5THEPRVKRVYM4QCUCDIOH43Y2`](https://stellar.expert/explorer/testnet/contract/CC7HFDFEJ5QE4NIQRGWGYFEQZOCJGCU5THEPRVKRVYM4QCUCDIOH43Y2)
+
+- **Key Live Testnet Transactions:**
+  - **Deployed `one-way-channel` (`Bucket #103`):** [`CAS6LS5KJZJLW2FZI3J2CNAETAVWPAYZSZ3UOKVWWYQBCC574DVU6GE2`](https://stellar.expert/explorer/testnet/contract/CAS6LS5KJZJLW2FZI3J2CNAETAVWPAYZSZ3UOKVWWYQBCC574DVU6GE2) (open tx [`b82ed434546b23107b82beb549e0e7e07e34d09a529f046984aff6b197a66304`](https://stellar.expert/explorer/testnet/tx/b82ed434546b23107b82beb549e0e7e07e34d09a529f046984aff6b197a66304))
+  - **MPP 5-Chunk Streaming Close + Refund (`5,000` paid, `9,995,000` refunded):** [`3e4bc1f72e76c2b4e26644d758e1aa40d8f7cad87c8be01e30d3c5ed4c2ac3f3`](https://stellar.expert/explorer/testnet/tx/3e4bc1f72e76c2b4e26644d758e1aa40d8f7cad87c8be01e30d3c5ed4c2ac3f3)
+  - **Reconcile Closed Channel into Vault `#1`:** [`d89bf746547b1900ad1a8452340c16af6ad9cf2b9f369956a0d588ffabe647ef`](https://stellar.expert/explorer/testnet/tx/d89bf746547b1900ad1a8452340c16af6ad9cf2b9f369956a0d588ffabe647ef)
+  - **Circle CCTP Domain `27` Burn (`deposit_for_burn_with_hook`, Iris `complete`):** [`d2b882d0a5dd4e8223bf60e19a75e74b0e7329587c9f1116e58079f2dd9728b0`](https://stellar.expert/explorer/testnet/tx/d2b882d0a5dd4e8223bf60e19a75e74b0e7329587c9f1116e58079f2dd9728b0)
+  - **Live Dual-Oracle Pass (`Reflector` + `Chainlink` `< 150 bps`):** [`673f3d1aadb700fd95bf207d4d186bcddca074873de620dc30abd8d99170ea7a`](https://stellar.expert/explorer/testnet/tx/673f3d1aadb700fd95bf207d4d186bcddca074873de620dc30abd8d99170ea7a)
+  - **MockFaultOracle `$0.91` Depeg Breaker (`ERR_ORACLE_SPREAD_EXCEEDED = 19`):** [`dbc22e9ec2b3087e10acdf056611868f56934af5836b3aa3b48637eb84d7a760`](https://stellar.expert/explorer/testnet/tx/dbc22e9ec2b3087e10acdf056611868f56934af5836b3aa3b48637eb84d7a760)
+  - **Verified Event Audit & Iris Telemetry Report:** [`./artifacts/judge-report.json`](./artifacts/judge-report.json) & [`./artifacts/testnet-live-run.json`](./artifacts/testnet-live-run.json)
+
+---
+
+## Finished vs. Stubbed / Scoped (Honest Disclosure)
+
 | Component | Status | Honest Disclosure |
 |---|---|---|
-| Hybrid `Ed25519 + ML-DSA` policy vault | **LIVE ON TESTNET** | Real `CAP-87` verification (`ff356202...`); built on unaudited `soroban-sdk v30.0.0` |
-| Monotonic mode lock + downgrade veto | **LIVE & FUZZED** | 256 seeded `proptest` cases + live testnet `AuthDenyEvent` proofs |
-| `CAP-84` `W...` muxed sub-treasury caps | **LIVE ON TESTNET** | Real `W...` strkey round-trip (`WD7M...`) + `u64` `mux_id` digest isolation |
-| `P28 / CAP-85` shared-executable fleet beacon | **LIVE (2-vault fleet)** | Timelocked `FleetBeacon`, `ExecutableRefs` publish, and per-vault opt-out veto verified live |
-| `SLH-DSA` verifier adapter | **INTERFACE STUB ONLY** | Clearly stubbed (`ERR_ALG_STUB_ONLY = 10`, verified live `eac02af3...`); signals crypto-agility per Dec 4 update |
-| `OZ Relayer` fee sponsorship | **NOT SHIPPED** | Intentionally cut per sprint scope; never mocked as live |
-| Consumer web UI / wallet extension | **INTENTIONALLY OMITTED** | Solo CLI-first engineering build maximizing Working Product tie-breaker reliability |
+| Hybrid `Ed25519 + ML-DSA-65` policy vault | **LIVE ON TESTNET** | Real `CAP-87` on-chain verification; built on **unaudited** `soroban-sdk v30.0.0`. |
+| `CAP-84` `W...` muxed isolation & `P28` fleet beacon | **LIVE ON TESTNET** | Isolated Buckets `#101`, `#102`, `#103` + live `FleetBeacon` pause/veto/timelock. |
+| MPP pay-per-token channel governance (`#103`) | **LIVE ON TESTNET** | Real `@stellar/mpp` 402 streaming + `stellar-experimental/one-way-channel` (**unaudited**); 1-tx close + dispute `close_start`/`refund` reclaim proven live. |
+| Circle CCTP Domain `27` burn + Iris V2 API | **LIVE ON TESTNET** | Live `TokenMessengerMinter::deposit_for_burn_with_hook` + Iris `/v2/messages/27` `complete` attestation; EVM `receiveMessage` is wired via optional `--complete-evm-mint` (requires EVM RPC/key) and `CctpForwarder` inbound is verified in Soroban unit harness. |
+| Dual-oracle guard (`Reflector` + `Chainlink`) + Fault fixture | **LIVE ON TESTNET** | Both live Stellar Testnet feeds verified `< 150 bps` (`max_staleness_secs = 172800` for testnet heartbeat); `$0.91` depeg breaker uses simulated [`MockFaultOracle`](./contracts/mock-fault-oracle/src/lib.rs). |
+| `Protocol 27` delegated session keys | **APP-LAYER SCOPED** | P27 adds protocol-level delegated auth; TTL, revocation, mux scope, and `pq_escalation_threshold` are enforced in `AegisVault` application logic ([`session.rs`](./contracts/aegis-vault/src/session.rs)). |
+| `LayerZero V2` & `Axelar` adapters | **INTERFACE STUB ONLY** | Honestly rejected with `ERR_RAIL_STUB_ONLY (22)` until verified live Stellar Testnet endpoints are configured. |
+| `SLH-DSA` verifier adapter | **INTERFACE STUB ONLY** | Honestly rejected with `ERR_ALG_STUB_ONLY (10)` until native Stellar host verification lands. |

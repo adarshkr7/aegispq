@@ -8,6 +8,7 @@ publish = false
 soroban-sdk = { workspace = true, features = ["testutils"] }
 aegis-vault = { path = "../../contracts/aegis-vault", features = ["testutils"] }
 fleet-beacon = { path = "../../contracts/fleet-beacon", features = ["testutils"] }
+mock-fault-oracle = { path = "../../contracts/mock-fault-oracle" }
 ml-dsa = { workspace = true }
 ed25519-dalek = { workspace = true }
 sha2 = { workspace = true }

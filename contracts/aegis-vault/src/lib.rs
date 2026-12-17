@@ -1,9 +1,13 @@
 #![no_std]
 
 pub mod adapters;
+pub mod bridge;
+pub mod channel_guard;
 pub mod error;
 pub mod events;
 pub mod muxed;
+pub mod oracle_guard;
+pub mod session;
 pub mod state;
 
 use soroban_sdk::{
@@ -15,14 +19,26 @@ use soroban_sdk::{
 };
 
 use crate::adapters::{validate_pq_pubkey, verify_hybrid_auth_core};
+use crate::bridge::{
+    audit_cross_chain_attempt_inner, execute_cross_chain_bridge_inner,
+    receive_cctp_inbound_inner, sync_cross_chain_policy_inner,
+};
+use crate::channel_guard::{
+    configure_channel_policy_inner, finish_channel_refund_inner, open_inference_channel_inner,
+    reconcile_closed_channel_inner, start_channel_reclaim_inner, top_up_inference_channel_inner,
+};
 use crate::error::AegisError;
 use crate::events::{
     emit_auth_deny, emit_bucket_lock, emit_fleet_tick, emit_key_enrolled, emit_mode_adv,
-    emit_spend_ok,
+    emit_oracle_chk, emit_spend_ok,
 };
 use crate::muxed::{check_and_record_bucket_spend, compute_domain_digest, validate_muxed_target};
+use crate::oracle_guard::evaluate_oracle_guard;
+use crate::session::{enroll_session_key_inner, revoke_session_key_inner};
 use crate::state::{
-    AlgId, BucketCap, DataKey, HybridSignature, MigrationMode, PolicyConfig, SignerSet,
+    AgentSessionKey, AlgId, BridgeRail, BucketCap, ChannelFundingPolicy, CrossChainPolicy,
+    DataKey, HybridSignature, MigrationMode, OracleGuardPolicy, PolicyConfig, RollingWindowState,
+    SignerSet,
 };
 
 #[contract]
@@ -368,6 +384,287 @@ impl AegisVault {
             .has(&DataKey::VetoedVersion(proposed_version))
     }
 
+    // -------------------------------------------------------------------------
+    // Gate 1 (Primary): MPP One-Way-Channel Governance (Bucket #103)
+    // -------------------------------------------------------------------------
+
+    pub fn configure_channel_policy(
+        env: Env,
+        token: Address,
+        channel_factory: Address,
+        budget_ceiling: i128,
+        refund_waiting_period: u32,
+    ) -> Result<(), AegisError> {
+        let config = Self::load_policy(&env)?;
+        config.admin.require_auth();
+        configure_channel_policy_inner(
+            &env,
+            token,
+            channel_factory,
+            budget_ceiling,
+            refund_waiting_period,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_inference_channel(
+        env: Env,
+        salt: BytesN<32>,
+        to: Address,
+        commitment_key: BytesN<32>,
+        initial_deposit: i128,
+        sig: HybridSignature,
+        session_key_pk: Option<BytesN<32>>,
+    ) -> Result<Address, AegisError> {
+        let config = Self::load_policy(&env)?;
+        let signers = Self::load_signers(&env)?;
+        open_inference_channel_inner(
+            &env,
+            &config,
+            &signers,
+            salt,
+            to,
+            commitment_key,
+            initial_deposit,
+            &sig,
+            session_key_pk,
+        )
+    }
+
+    pub fn top_up_inference_channel(
+        env: Env,
+        channel_addr: Address,
+        additional_amount: i128,
+        sig: HybridSignature,
+        session_key_pk: Option<BytesN<32>>,
+    ) -> Result<(), AegisError> {
+        let config = Self::load_policy(&env)?;
+        let signers = Self::load_signers(&env)?;
+        top_up_inference_channel_inner(
+            &env,
+            &config,
+            &signers,
+            channel_addr,
+            additional_amount,
+            &sig,
+            session_key_pk,
+        )
+    }
+
+    pub fn start_channel_reclaim(env: Env, channel_addr: Address) -> Result<(), AegisError> {
+        let config = Self::load_policy(&env)?;
+        config.admin.require_auth();
+        start_channel_reclaim_inner(&env, channel_addr)
+    }
+
+    pub fn finish_channel_refund(env: Env, channel_addr: Address) -> Result<i128, AegisError> {
+        let config = Self::load_policy(&env)?;
+        config.admin.require_auth();
+        finish_channel_refund_inner(&env, channel_addr)
+    }
+
+    pub fn reconcile_closed_channel(env: Env, channel_addr: Address) -> Result<i128, AegisError> {
+        reconcile_closed_channel_inner(&env, channel_addr)
+    }
+
+    pub fn get_channel_policy(env: Env) -> Result<ChannelFundingPolicy, AegisError> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::ChannelPolicy)
+            .ok_or(AegisError::ErrBucketNotConfigured)
+    }
+
+    // -------------------------------------------------------------------------
+    // Gate 2: App-Layer P27 Session Keys & Cross-Chain Treasury Router (#102)
+    // -------------------------------------------------------------------------
+
+    pub fn enroll_session_key(
+        env: Env,
+        mux_id: u64,
+        pubkey: BytesN<32>,
+        valid_until_ledger: u32,
+    ) -> Result<(), AegisError> {
+        let config = Self::load_policy(&env)?;
+        config.admin.require_auth();
+        enroll_session_key_inner(&env, mux_id, pubkey, valid_until_ledger)
+    }
+
+    pub fn revoke_session_key(env: Env, pubkey: BytesN<32>) -> Result<(), AegisError> {
+        let config = Self::load_policy(&env)?;
+        config.admin.require_auth();
+        revoke_session_key_inner(&env, &pubkey)
+    }
+
+    pub fn get_session_key(env: Env, pubkey: BytesN<32>) -> Result<AgentSessionKey, AegisError> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::SessionKey(pubkey))
+            .ok_or(AegisError::ErrUnauthorized)
+    }
+
+    pub fn configure_cross_chain(
+        env: Env,
+        mux_id: u64,
+        policy: CrossChainPolicy,
+    ) -> Result<(), AegisError> {
+        let config = Self::load_policy(&env)?;
+        config.admin.require_auth();
+        if policy.max_per_tx <= 0 || policy.rolling_window_cap < policy.max_per_tx {
+            return Err(AegisError::ErrInvalidAmount);
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::CrossChainPolicy(mux_id), &policy);
+        Ok(())
+    }
+
+    pub fn get_cross_chain_policy(env: Env, mux_id: u64) -> Result<CrossChainPolicy, AegisError> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::CrossChainPolicy(mux_id))
+            .ok_or(AegisError::ErrBucketNotConfigured)
+    }
+
+    pub fn get_rolling_window(env: Env, mux_id: u64) -> RollingWindowState {
+        env.storage()
+            .persistent()
+            .get(&DataKey::RollingWindow(mux_id))
+            .unwrap_or(RollingWindowState {
+                window_start_ledger: env.ledger().sequence(),
+                spent_in_window: 0,
+            })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_cross_chain_bridge(
+        env: Env,
+        rail: BridgeRail,
+        mux_id: u64,
+        destination_domain: u32,
+        recipient_hash: BytesN<32>,
+        burn_token: Address,
+        amount: i128,
+        max_fee: i128,
+        sig: HybridSignature,
+        session_key_pk: Option<BytesN<32>>,
+    ) -> Result<(), AegisError> {
+        let config = Self::load_policy(&env)?;
+        let signers = Self::load_signers(&env)?;
+        execute_cross_chain_bridge_inner(
+            &env,
+            &config,
+            &signers,
+            rail,
+            mux_id,
+            destination_domain,
+            recipient_hash,
+            burn_token,
+            amount,
+            max_fee,
+            &sig,
+            session_key_pk,
+        )
+    }
+
+    pub fn receive_cctp_inbound(
+        env: Env,
+        mux_id: u64,
+        token: Address,
+        message: Bytes,
+        attestation: Bytes,
+    ) -> Result<i128, AegisError> {
+        receive_cctp_inbound_inner(&env, mux_id, token, message, attestation)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_cross_chain_policy(
+        env: Env,
+        mux_id: u64,
+        dst_eid: u32,
+        policy_hash: BytesN<32>,
+        options: Bytes,
+        sig: HybridSignature,
+        session_key_pk: Option<BytesN<32>>,
+    ) -> Result<(), AegisError> {
+        let config = Self::load_policy(&env)?;
+        let signers = Self::load_signers(&env)?;
+        sync_cross_chain_policy_inner(
+            &env,
+            &config,
+            &signers,
+            mux_id,
+            dst_eid,
+            policy_hash,
+            options,
+            &sig,
+            session_key_pk,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn audit_cross_chain_attempt(
+        env: Env,
+        rail: BridgeRail,
+        mux_id: u64,
+        destination_domain: u32,
+        recipient_hash: BytesN<32>,
+        amount: i128,
+        sig: HybridSignature,
+        session_key_pk: Option<BytesN<32>>,
+    ) -> Result<u32, AegisError> {
+        let config = Self::load_policy(&env)?;
+        let signers = Self::load_signers(&env)?;
+        Ok(audit_cross_chain_attempt_inner(
+            &env,
+            &config,
+            &signers,
+            rail,
+            mux_id,
+            destination_domain,
+            recipient_hash,
+            amount,
+            &sig,
+            session_key_pk,
+        ))
+    }
+
+    // -------------------------------------------------------------------------
+    // Gate 3A: Oracle Market Circuit Breaker
+    // -------------------------------------------------------------------------
+
+    pub fn configure_oracle_guard(env: Env, policy: OracleGuardPolicy) -> Result<(), AegisError> {
+        let config = Self::load_policy(&env)?;
+        config.admin.require_auth();
+        env.storage().persistent().set(&DataKey::OraclePolicy, &policy);
+        Ok(())
+    }
+
+    pub fn get_oracle_guard(env: Env) -> Result<OracleGuardPolicy, AegisError> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::OraclePolicy)
+            .ok_or(AegisError::ErrBucketNotConfigured)
+    }
+
+    pub fn probe_oracle_guard(env: Env) -> Result<u32, AegisError> {
+        let policy: OracleGuardPolicy = env
+            .storage()
+            .persistent()
+            .get(&DataKey::OraclePolicy)
+            .ok_or(AegisError::ErrBucketNotConfigured)?;
+        match evaluate_oracle_guard(&env, &policy) {
+            Ok((p1, p2, bps)) => {
+                emit_oracle_chk(&env, true, 0, p1, p2, bps);
+                Ok(0)
+            }
+            Err(err) => {
+                let code = err as u32;
+                emit_oracle_chk(&env, false, code, 0, 0, 0);
+                Ok(code)
+            }
+        }
+    }
+
     fn load_policy(env: &Env) -> Result<PolicyConfig, AegisError> {
         env.storage()
             .instance()
@@ -399,8 +696,18 @@ impl CustomAccountInterface for AegisVault {
         let signers = Self::load_signers(&env)?;
         let raw_digest = BytesN::from_array(&env, &signature_payload.to_array());
 
-        // Bind signature payload into domain-separated digest unless caller signed raw payload directly;
-        // enforce muxed bucket & epoch domain separation in __check_auth as well.
+        if let Some(bucket) = env
+            .storage()
+            .persistent()
+            .get::<_, BucketCap>(&DataKey::Bucket(signature.mux_id))
+        {
+            if bucket.quarantined {
+                return Err(AegisError::ErrBucketQuarantined);
+            }
+        }
+
+        // Bind signature payload into domain-separated digest and enforce
+        // muxed bucket & epoch domain separation in __check_auth as well.
         let expected_digest = compute_domain_digest(
             &env,
             signature.mux_id,

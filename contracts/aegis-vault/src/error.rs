@@ -36,4 +36,22 @@ pub enum AegisError {
     ErrBucketNotConfigured = 16,
     /// Fleet upgrade was vetoed or vault executable hash is pinned.
     ErrFleetVetoed = 17,
+    /// Oracle timestamp exceeded configured max_staleness_secs threshold.
+    ErrOracleStale = 18,
+    /// Dual-oracle spread exceeded configured max_bps_spread circuit breaker.
+    ErrOracleSpreadExceeded = 19,
+    /// Cross-chain destination domain is not allowlisted in CrossChainPolicy.
+    ErrDomainDenied = 20,
+    /// Cross-chain 32-byte recipient hash is not allowlisted in CrossChainPolicy.
+    ErrRecipientDenied = 21,
+    /// Requested cross-chain rail is an interface stub only (not wired live).
+    ErrRailStubOnly = 22,
+    /// Operation exceeds session ceiling/threshold and requires Hybrid Ed25519 + ML-DSA quorum.
+    ErrPqEscalationRequired = 23,
+    /// Application-layer delegated session key has expired or been revoked.
+    ErrSessionKeyExpired = 24,
+    /// No active MPP payment channel is recorded for Bucket #103.
+    ErrChannelNotFound = 25,
+    /// A previous MPP payment channel is still active or channel state forbids this transition.
+    ErrChannelActive = 26,
 }

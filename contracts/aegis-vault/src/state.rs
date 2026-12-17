@@ -66,6 +66,88 @@ pub struct HybridSignature {
 }
 
 #[contracttype]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum BridgeRail {
+    Cctp = 1,
+    LayerZeroV2 = 2,
+    AxelarStub = 3,
+}
+
+#[contracttype]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum OracleFeedKind {
+    Reflector = 1,
+    Chainlink = 2,
+    MockFault = 3,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChannelFundingPolicy {
+    pub token: Address,
+    pub channel_factory: Address,
+    pub budget_ceiling: i128,
+    pub funded_total: i128,
+    pub reclaimed_total: i128,
+    pub active_channel: Option<Address>,
+    pub session_commitment_key: Option<BytesN<32>>,
+    pub recipient: Option<Address>,
+    pub refund_waiting_period: u32,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AgentSessionKey {
+    pub mux_id: u64,
+    pub pubkey: BytesN<32>,
+    pub valid_until_ledger: u32,
+    pub revoked: bool,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CrossChainPolicy {
+    pub allowed_domains: soroban_sdk::Vec<u32>,
+    pub allowed_recipients: soroban_sdk::Vec<BytesN<32>>,
+    pub max_per_tx: i128,
+    pub rolling_window_cap: i128,
+    pub rolling_window_ledgers: u32,
+    pub pq_escalation_threshold: i128,
+    pub cctp_messenger: Address,
+    pub cctp_forwarder: Option<Address>,
+    pub lz_endpoint: Option<Address>,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RollingWindowState {
+    pub window_start_ledger: u32,
+    pub spent_in_window: i128,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OracleFeedSpec {
+    pub contract: Address,
+    pub kind: OracleFeedKind,
+    pub feed_id: BytesN<32>,
+    pub asset_symbol: soroban_sdk::Symbol,
+    pub decimals: u32,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OracleGuardPolicy {
+    pub primary: OracleFeedSpec,
+    pub secondary: OracleFeedSpec,
+    pub max_staleness_secs: u64,
+    pub max_bps_spread: u32,
+    pub enabled: bool,
+}
+
+#[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DataKey {
     Policy,
@@ -74,4 +156,16 @@ pub enum DataKey {
     Bucket(u64),
     UsedNonce(BytesN<32>),
     VetoedVersion(u64),
+    /// Bucket #103 MPP one-way-channel funding & budget cap state.
+    ChannelPolicy,
+    /// App-layer delegated session keys keyed by 32-byte Ed25519 pubkey.
+    SessionKey(BytesN<32>),
+    /// Cross-chain routing policy keyed by u64 mux_id (e.g., 102).
+    CrossChainPolicy(u64),
+    /// Cross-chain rolling spend window keyed by u64 mux_id.
+    RollingWindow(u64),
+    /// Dual-oracle staleness & spread circuit-breaker policy.
+    OraclePolicy,
+    /// Registry of vault-approved MPP channel addresses to verify __check_auth scopes.
+    ApprovedChannel(Address),
 }

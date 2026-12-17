@@ -1,0 +1,16 @@
+{
+  "channel": "CDC4GOKPX7GMZ6LZG3XXT7ITRCYDZDRK5FEMEWU2A446UYK3CBS6PJHH",
+  "serverUrl": "http://127.0.0.1:3449",
+  "chunksRequested": 5,
+  "chunksPaid": 5,
+  "totalTokensReceived": 50,
+  "cumulativeStroopsSpent": "5000",
+  "depositedStroops": "1000000",
+  "withdrawnStroops": "5000",
+  "channelRemainingBalanceStroops": "0",
+  "refundedToVaultStroops": "995000",
+  "closeTxHash": "9a2d2f4240ab88f4e94d3c17329fcef4bbb8fb498bc4a8ee326d829bb95d8308",
+  "streamSource": "deterministic-local-fallback",
+  "stoppedReason": "completed",
+  "elapsedMs": 15286
+}

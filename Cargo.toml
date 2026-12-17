@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "contracts/aegis-vault",
     "contracts/fleet-beacon",
+    "contracts/mock-fault-oracle",
     "crates/aegis-harness",
     "crates/aegis-cli",
 ]

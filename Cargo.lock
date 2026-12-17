@@ -30,6 +30,7 @@ dependencies = [
  "fleet-beacon",
  "hex",
  "ml-dsa",
+ "mock-fault-oracle",
  "proptest",
  "reqwest",
  "serde",
@@ -1729,6 +1730,13 @@ dependencies = [
  "pkcs8 0.11.0",
  "shake",
  "signature 3.0.0",
+]
+
+[[package]]
+name = "mock-fault-oracle"
+version = "0.1.0"
+dependencies = [
+ "soroban-sdk",
 ]
 
 [[package]]
