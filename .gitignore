@@ -1,0 +1,21 @@
+# Rust / Cargo build artifacts
+/target/
+**/target/
+**/*.rs.bk
+*.wasm.map
+
+# Secrets, keypairs, and local env files (NEVER commit secret keys)
+.env
+.env.*
+*.secret
+*.key
+.stellar/
+keys/
+!deployments/testnet.json
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp

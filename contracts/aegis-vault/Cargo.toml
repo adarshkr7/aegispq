@@ -1,0 +1,22 @@
+[package]
+name = "aegis-vault"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+doctest = false
+
+[features]
+testutils = ["soroban-sdk/testutils"]
+
+[dependencies]
+soroban-sdk = { workspace = true }
+
+[dev-dependencies]
+soroban-sdk = { workspace = true, features = ["testutils"] }
+ml-dsa = { workspace = true }
+ed25519-dalek = { workspace = true }
+sha2 = { workspace = true }
+proptest = { workspace = true }

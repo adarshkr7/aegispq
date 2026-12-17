@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = [
+    "contracts/aegis-vault",
+    "contracts/fleet-beacon",
+    "crates/aegis-harness",
+    "crates/aegis-cli",
+]
+
+[workspace.dependencies]
+soroban-sdk = { version = "30.0.0" }
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc"] }
+ed25519-dalek = { version = "2.1.1", default-features = false }
+sha2 = { version = "0.10.8", default-features = false }
+proptest = "1.5.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+hex = "0.4"
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+
+[profile.dev.package.ml-dsa]
+opt-level = 3
+
+[profile.dev.package.module-lattice]
+opt-level = 3
+
+[profile.dev.package.sha3]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.ed25519-dalek]
+opt-level = 3
+
+[profile.release]
+opt-level = "z"
+overflow-checks = true
+debug = 0
+strip = "symbols"
+debug-assertions = false
+panic = "abort"
+codegen-units = 1
+lto = true
+
+[profile.release-with-logs]
+inherits = "release"
+debug-assertions = true
