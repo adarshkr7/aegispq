@@ -96,7 +96,7 @@ pub fn audit_contract_events(
                     "type": "contract",
                     "contractIds": [contract_id]
                 }],
-                "pagination": { "limit": 50 }
+                "pagination": { "limit": 200 }
             }
         }))
         .send()
@@ -128,7 +128,7 @@ pub fn audit_contract_events(
                     "type": "contract",
                     "contractIds": [contract_id]
                 }],
-                "pagination": { "limit": 50 }
+                "pagination": { "limit": 200 }
             }
         }))
         .send()

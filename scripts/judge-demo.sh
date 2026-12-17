@@ -13,6 +13,7 @@ LIVE_RUN_PATH="$ARTIFACTS_DIR/testnet-live-run.json"
 
 MODE="testnet"
 COMPLETE_EVM_MINT="false"
+UPDATE_DEPLOYMENTS="false"
 
 for arg in "$@"; do
   case "$arg" in
@@ -25,13 +26,16 @@ for arg in "$@"; do
     --complete-evm-mint)
       COMPLETE_EVM_MINT="true"
       ;;
+    --update-deployments)
+      UPDATE_DEPLOYMENTS="true"
+      ;;
     -h|--help)
-      echo "Usage: $0 [--offline | --testnet] [--complete-evm-mint]"
+      echo "Usage: $0 [--offline | --testnet] [--complete-evm-mint] [--update-deployments]"
       exit 0
       ;;
     *)
       echo "Unknown flag: $arg" >&2
-      echo "Usage: $0 [--offline | --testnet] [--complete-evm-mint]" >&2
+      echo "Usage: $0 [--offline | --testnet] [--complete-evm-mint] [--update-deployments]" >&2
       exit 1
       ;;
   esac
@@ -392,7 +396,7 @@ if ! ORACLE_OK_RAW=$(stellar contract invoke --id "$VAULT_1_ID" --source-account
   exit 1
 fi
 ORACLE_OK_TX=$(extract_tx "$ORACLE_OK_RAW")
-echo "      [ORACLE PASS] Live Reflector + Chainlink spread within 150 bps (tx: $ORACLE_OK_TX)"
+echo "      [ORACLE LIVE PASS] Live Reflector + Chainlink USDC/USD spread within 150 bps (Chainlink testnet tol=172800s; tx: $ORACLE_OK_TX)"
 
 if ! ORACLE_FAULT_RAW=$(stellar contract invoke --id "$VAULT_2_ID" --source-account aegis-deployer --network testnet --send=yes -- probe_oracle_guard 2>&1); then
   echo "ERROR running Vault #2 probe_oracle_guard:" >&2
@@ -400,7 +404,7 @@ if ! ORACLE_FAULT_RAW=$(stellar contract invoke --id "$VAULT_2_ID" --source-acco
   exit 1
 fi
 ORACLE_FAULT_TX=$(extract_tx "$ORACLE_FAULT_RAW")
-echo "      [ORACLE TRIP #19] MockFaultOracle \$0.91 depeg circuit-breaker fired on-chain (tx: $ORACLE_FAULT_TX)"
+echo "      [ORACLE MOCK-FAULT TRIP #19] Reflector + MockFaultOracle (\$0.91 simulated fixture) tripped circuit breaker (tx: $ORACLE_FAULT_TX)"
 
 if stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=no -- \
   execute_cross_chain_bridge --rail 3 --mux_id 102 --destination_domain 6 \
@@ -410,7 +414,7 @@ if stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --
   echo "ERROR: Expected AxelarStub to fail with ErrRailStubOnly (#22)" >&2
   exit 1
 fi
-echo "      [STUB HONESTY #22] AxelarStub & unverified LayerZeroV2 reject cleanly"
+echo "      [STUB HONESTY #22] AxelarStub & unverified LayerZeroV2 (lz_endpoint=None) reject cleanly"
 
 echo "[5/6] Upgrade 1 Live (Bucket #102): Circle CCTP Domain 27 -> 6 Burn (0.001 USDC)..."
 
@@ -426,8 +430,92 @@ fi
 CCTP_BURN_TX=$(extract_tx "$CCTP_RAW")
 echo "      CCTP deposit_for_burn_with_hook confirmed (tx: $CCTP_BURN_TX)"
 
-echo "[6/6] Auditing queryEvents / Iris Sandbox receipts & writing final reports..."
-run_aegis_cli audit-testnet --deployments "$DEPLOYMENTS" --out-report "$REPORT_PATH"
+CCTP_EVM_MINT_TX=""
+if [[ "$COMPLETE_EVM_MINT" == "true" ]]; then
+  echo ""
+  echo "[OPTIONAL --complete-evm-mint] Polling Circle Iris Sandbox V2 for Domain 27..."
+  TARGET_BURN="${CCTP_BURN_TX:-$RECORDED_CCTP_BURN_TX}"
+  IRIS_RES=$(run_aegis_cli iris-poll --source-domain 27 --tx-hash "$TARGET_BURN" --timeout-secs 120)
+  echo "$IRIS_RES" > "$ARTIFACTS_DIR/iris-attestation.json"
+  echo "      Iris attestation complete -> $ARTIFACTS_DIR/iris-attestation.json"
+
+  EVM_MT="${EVM_MESSAGE_TRANSMITTER:-0xe737e5cebeeba77efe34d4aa090756590b1ce275}"
+  if [[ -n "${EVM_RPC_URL:-}" && -n "${EVM_PRIVATE_KEY:-}" ]]; then
+    IRIS_MSG=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).message)' "$ARTIFACTS_DIR/iris-attestation.json")
+    IRIS_ATT=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).attestation)' "$ARTIFACTS_DIR/iris-attestation.json")
+    if command -v cast >/dev/null 2>&1; then
+      CAST_OUT=$(cast send "$EVM_MT" "receiveMessage(bytes,bytes)" "$IRIS_MSG" "$IRIS_ATT" \
+        --rpc-url "$EVM_RPC_URL" --private-key "$EVM_PRIVATE_KEY" 2>&1)
+      CCTP_EVM_MINT_TX=$(echo "$CAST_OUT" | grep -oE '0x[0-9a-fA-F]{64}' | head -n1 || true)
+    else
+      CCTP_EVM_MINT_TX=$(NODE_PATH="$MPP_STAGE_DIR/node_modules" node -e '
+        const { createWalletClient, http, parseAbi } = require("viem");
+        const { privateKeyToAccount } = require("viem/accounts");
+        (async () => {
+          const account = privateKeyToAccount(process.argv[2]);
+          const client = createWalletClient({ account, transport: http(process.argv[1]) });
+          const hash = await client.writeContract({
+            address: process.argv[3],
+            abi: parseAbi(["function receiveMessage(bytes message, bytes attestation) returns (bool)"]),
+            functionName: "receiveMessage",
+            args: [process.argv[4], process.argv[5]],
+          });
+          console.log(hash);
+        })();
+      ' "$EVM_RPC_URL" "$EVM_PRIVATE_KEY" "$EVM_MT" "$IRIS_MSG" "$IRIS_ATT")
+    fi
+    echo "      Destination EVM receiveMessage() submitted: $CCTP_EVM_MINT_TX"
+  else
+    echo "      [INFO] Set EVM_RPC_URL & EVM_PRIVATE_KEY (Base Sepolia ETH gas; optional EVM_MESSAGE_TRANSMITTER=$EVM_MT) to submit receiveMessage() on EVM testnet."
+  fi
+fi
+
+echo "[6/6] Syncing run proof manifest, auditing queryEvents / Iris Sandbox receipts & writing final reports..."
+RUN_DEPLOYMENTS="/tmp/aegispq-run-deployment.json"
+node -e '
+  const fs = require("fs");
+  const dep = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+  const update = {
+    mpp_channel_id: process.argv[2],
+    mpp_open_tx: process.argv[3],
+    mpp_close_tx: process.argv[4],
+    mpp_reconcile_tx: process.argv[5],
+    denied_bridge_tx: process.argv[6],
+    oracle_ok_tx: process.argv[7],
+    oracle_fault_tx: process.argv[8],
+    cctp_burn_tx: process.argv[9],
+    cctp_evm_mint_tx: process.argv[10],
+  };
+  dep.mpp_channel_id = update.mpp_channel_id;
+  dep.mpp_close_tx_hash = update.mpp_close_tx;
+  dep.cctp_burn_tx_hash = update.cctp_burn_tx;
+  if (update.cctp_evm_mint_tx) {
+    dep.cctp_evm_mint_tx_hash = update.cctp_evm_mint_tx;
+  }
+  const seen = new Set(Array.isArray(dep.tx_hashes) ? dep.tx_hashes : []);
+  for (const h of [
+    update.mpp_open_tx,
+    update.mpp_close_tx,
+    update.mpp_reconcile_tx,
+    update.denied_bridge_tx,
+    update.oracle_ok_tx,
+    update.oracle_fault_tx,
+    update.cctp_burn_tx,
+  ]) {
+    if (h && !seen.has(h)) seen.add(h);
+  }
+  dep.tx_hashes = Array.from(seen);
+  fs.writeFileSync(process.argv[11], JSON.stringify(dep, null, 2) + "\n");
+  if (process.argv[12] === "true") {
+    fs.writeFileSync(process.argv[1], JSON.stringify(dep, null, 2) + "\n");
+  }
+' "$DEPLOYMENTS" "$MPP_CHANNEL_ID" "$MPP_OPEN_TX" "$MPP_CLOSE_TX" "$RECONCILE_TX" "$DENIED_BRIDGE_TX" "$ORACLE_OK_TX" "$ORACLE_FAULT_TX" "$CCTP_BURN_TX" "$CCTP_EVM_MINT_TX" "$RUN_DEPLOYMENTS" "$UPDATE_DEPLOYMENTS"
+
+AUDIT_INPUT="$RUN_DEPLOYMENTS"
+if [[ "$UPDATE_DEPLOYMENTS" == "true" ]]; then
+  AUDIT_INPUT="$DEPLOYMENTS"
+fi
+run_aegis_cli audit-testnet --deployments "$AUDIT_INPUT" --out-report "$REPORT_PATH"
 
 ELAPSED=$(( $(date +%s) - START_EPOCH ))
 cat > "$LIVE_RUN_PATH" <<EOF
@@ -441,27 +529,11 @@ cat > "$LIVE_RUN_PATH" <<EOF
   "denied_domain_bridge_tx": "$DENIED_BRIDGE_TX",
   "dual_oracle_pass_tx": "$ORACLE_OK_TX",
   "fault_oracle_trip_tx": "$ORACLE_FAULT_TX",
-  "cctp_burn_tx": "$CCTP_BURN_TX"
+  "cctp_burn_tx": "$CCTP_BURN_TX",
+  "cctp_evm_mint_tx": $( [[ -n "$CCTP_EVM_MINT_TX" ]] && echo "\"$CCTP_EVM_MINT_TX\"" || echo "null" ),
+  "cctp_forward_tx": null
 }
 EOF
-
-if [[ "$COMPLETE_EVM_MINT" == "true" ]]; then
-  echo ""
-  echo "[OPTIONAL --complete-evm-mint] Polling Circle Iris Sandbox V2 for Domain 27..."
-  TARGET_BURN="${CCTP_BURN_TX:-$RECORDED_CCTP_BURN_TX}"
-  IRIS_RES=$(run_aegis_cli iris-poll --source-domain 27 --tx-hash "$TARGET_BURN" --timeout-secs 120)
-  echo "$IRIS_RES" > "$ARTIFACTS_DIR/iris-attestation.json"
-  echo "      Iris attestation complete -> $ARTIFACTS_DIR/iris-attestation.json"
-
-  if [[ -n "${EVM_RPC_URL:-}" && -n "${EVM_PRIVATE_KEY:-}" && -n "${EVM_MESSAGE_TRANSMITTER:-}" ]] && command -v cast >/dev/null 2>&1; then
-    IRIS_MSG=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).message)' "$ARTIFACTS_DIR/iris-attestation.json")
-    IRIS_ATT=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).attestation)' "$ARTIFACTS_DIR/iris-attestation.json")
-    cast send "$EVM_MESSAGE_TRANSMITTER" "receiveMessage(bytes,bytes)" "$IRIS_MSG" "$IRIS_ATT" \
-      --rpc-url "$EVM_RPC_URL" --private-key "$EVM_PRIVATE_KEY"
-  else
-    echo "      [INFO] Provide EVM_RPC_URL, EVM_PRIVATE_KEY, and EVM_MESSAGE_TRANSMITTER (with Foundry 'cast') to submit receiveMessage() on EVM testnet."
-  fi
-fi
 
 echo ""
 echo "[PASS] Always-Live Protocol 30 Judge Gate completed in ${ELAPSED}s!"

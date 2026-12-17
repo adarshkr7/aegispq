@@ -4,8 +4,8 @@
   "rpc_baseline": {
     "version": "30.0.1-6b6ec60c8bde5a93984b6290065d3882d384b25d",
     "protocol_version": 30,
-    "latest_sequence": 6299396,
-    "close_time": "1797520634"
+    "latest_sequence": 6299480,
+    "close_time": "1797521054"
   },
   "offline_suite": {
     "status": "PASS",
@@ -101,11 +101,11 @@
     "token_id": "CDQMXPPRR35KGEUH44KN6OGMNQZ5VLDNCTKNXJHECCXDOFTPC5CPM2BE",
     "usdc_token_id": "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
     "channel_factory_id": "CA7XTBZNJ6CFY6T3RCTZMQXUGNXOL7LNBS456BXDQPQO5YVK42AP6GRW",
-    "mpp_channel_id": "CAS6LS5KJZJLW2FZI3J2CNAETAVWPAYZSZ3UOKVWWYQBCC574DVU6GE2",
-    "mpp_close_tx_hash": "3e4bc1f72e76c2b4e26644d758e1aa40d8f7cad87c8be01e30d3c5ed4c2ac3f3",
+    "mpp_channel_id": "CCHRJ65FHVELBXLJW4PVPDZRY2ZJILS5ID5I32KR6XB73JXOJUFUGGHJ",
+    "mpp_close_tx_hash": "83d4efd5ba546712f312ebb46681940a38eb77c48cb206121eaa78f99aa9554d",
     "cctp_messenger_id": "CDNG7HXAPBWICI2E3AUBP3YZWZELJLYSB6F5CC7WLDTLTHVM74SLRTHP",
     "cctp_forwarder_id": "CA66Q2WFBND6V4UEB7RD4SAXSVIWMD6RA4X3U32ELVFGXV5PJK4T4VSZ",
-    "cctp_burn_tx_hash": "d2b882d0a5dd4e8223bf60e19a75e74b0e7329587c9f1116e58079f2dd9728b0",
+    "cctp_burn_tx_hash": "2425f3df3b1e40f19d3c110c721f8e5d4887548b1ca3e298a83da6131f99a297",
     "cctp_evm_mint_tx_hash": null,
     "cctp_forward_tx_hash": null,
     "reflector_oracle_id": "CCYOZJCOPG34LLQQ7N24YXBM7LL62R7ONMZ3G6WZAAYPB5OYKOMJRN63",
@@ -152,13 +152,20 @@
       "78cdc5a4ffbf066e04bd188f40dd374bfce120b88cb60052a6e4a5488c827473",
       "0e6eb8b34a6a035805addb7dbd0797971084955b35c6b4c3edc869ecb40713f4",
       "da58b514aac4faae1b1845715702fe431c9f9f6e01b390a898cd7de3736689a9",
-      "ae2356f96d6357b38ca7378430df76074225065f336ca8b2bb02ece54f25450a"
+      "ae2356f96d6357b38ca7378430df76074225065f336ca8b2bb02ece54f25450a",
+      "598a9012628b3989827d3f42e87d50f346791942ddacf56c85b9db145a763d36",
+      "83d4efd5ba546712f312ebb46681940a38eb77c48cb206121eaa78f99aa9554d",
+      "2ab9593427ffe25dd0032a42762230412556127585323b1e513b2d06cd5f94b6",
+      "f03177048ef160b2b31b100994ebfbcc8b28d6ce309147997379aa46d0bd4f1e",
+      "16e393486910bb5dbafb5e582351e76156301b293a4c0fe6f940a96efa69b7c9",
+      "d538160e9de020f5985dced17f479cac29a21dbd8ea6aaaf21faee756b7d4e0d",
+      "2425f3df3b1e40f19d3c110c721f8e5d4887548b1ca3e298a83da6131f99a297"
     ]
   },
   "testnet_event_audit": {
     "query_method_used": "getEvents (fallback)",
     "fallback_triggered": true,
-    "total_events_decoded": 35,
+    "total_events_decoded": 41,
     "v1_topics_seen": [
       "v1/key_enrolled",
       "v1/mode_adv",
@@ -183,6 +190,12 @@
       "v1/chan_open",
       "v1/chan_reclaim",
       "v1/chan_reclaim",
+      "v1/chan_open",
+      "v1/chan_reclaim",
+      "v1/auth_deny",
+      "v1/oracle_chk",
+      "v1/oracle_chk",
+      "v1/bridge_out",
       "v1/chan_open",
       "v1/chan_reclaim",
       "v1/auth_deny",

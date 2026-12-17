@@ -1,12 +1,14 @@
 {
   "mode": "testnet_always_live",
-  "elapsed_seconds": 105,
-  "mpp_channel_id": "CDC4GOKPX7GMZ6LZG3XXT7ITRCYDZDRK5FEMEWU2A446UYK3CBS6PJHH",
-  "mpp_open_tx": "79cd3b8afb70ee2a04445ade289432820305659407bf86b18ee5351a6843d998",
-  "mpp_close_tx": "9a2d2f4240ab88f4e94d3c17329fcef4bbb8fb498bc4a8ee326d829bb95d8308",
-  "mpp_reconcile_tx": "3b682c03d6611e7fa4d5b0bac6675df4bb76377a6a3226a2eb284eb55d72c2fc",
-  "denied_domain_bridge_tx": "c57f7f3022c32a7385277be5aaffe0fdb6d585857e3864d1c437f190cf7aa093",
-  "dual_oracle_pass_tx": "f001f909bc34b260a6f56f8a9e7c27f9fc19d2677d8727c361b580de42a33e5a",
-  "fault_oracle_trip_tx": "365444efb5539b2e72cb5f8ad9d7d236f6fcab2ed156c23dbbf6993453390d91",
-  "cctp_burn_tx": "dee7069252eec2111be25beced62a27b614165e5e0e8983c5f8ec7f93f32e122"
+  "elapsed_seconds": 98,
+  "mpp_channel_id": "CCHRJ65FHVELBXLJW4PVPDZRY2ZJILS5ID5I32KR6XB73JXOJUFUGGHJ",
+  "mpp_open_tx": "598a9012628b3989827d3f42e87d50f346791942ddacf56c85b9db145a763d36",
+  "mpp_close_tx": "83d4efd5ba546712f312ebb46681940a38eb77c48cb206121eaa78f99aa9554d",
+  "mpp_reconcile_tx": "2ab9593427ffe25dd0032a42762230412556127585323b1e513b2d06cd5f94b6",
+  "denied_domain_bridge_tx": "f03177048ef160b2b31b100994ebfbcc8b28d6ce309147997379aa46d0bd4f1e",
+  "dual_oracle_pass_tx": "16e393486910bb5dbafb5e582351e76156301b293a4c0fe6f940a96efa69b7c9",
+  "fault_oracle_trip_tx": "d538160e9de020f5985dced17f479cac29a21dbd8ea6aaaf21faee756b7d4e0d",
+  "cctp_burn_tx": "2425f3df3b1e40f19d3c110c721f8e5d4887548b1ca3e298a83da6131f99a297",
+  "cctp_evm_mint_tx": null,
+  "cctp_forward_tx": null
 }
