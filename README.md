@@ -21,7 +21,7 @@ Stellar’s **Dec 4, 2026 Quantum Preparedness Update** highlights hybrid **ML-D
 
 ## One-Command Judge Verification (`< 2 minutes`)
 ```bash
-git clone <YOUR_REPO_URL> && cd steller
+git clone https://github.com/adarshkr7/aegispq.git && cd aegispq
 ./scripts/judge-demo.sh --testnet
 ```
 Air-gapped local replay (no network needed):
