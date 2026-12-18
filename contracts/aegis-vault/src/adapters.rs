@@ -130,7 +130,9 @@ pub fn verify_hybrid_auth_core(
         return Err(AegisError::ErrModeLocked);
     }
 
-    if sig.pq_alg != signers.mldsa_alg && config.mode >= MigrationMode::HybridEnforced {
+    if sig.pq_alg != signers.mldsa_alg
+        && (config.mode >= MigrationMode::HybridEnforced || !sig.pq_sig.is_empty())
+    {
         return Err(AegisError::ErrInvalidQuorum);
     }
 
@@ -167,8 +169,8 @@ pub fn verify_hybrid_auth_core(
             verify_mldsa_leg(env, sig.pq_alg, &signers.mldsa_pk, digest, &sig.pq_sig)?;
         }
         MigrationMode::PqOnly | MigrationMode::SunsetLocked => {
-            // Classical Ed25519 leg is retired; only post-quantum ML-DSA is accepted.
-            if sig.ed25519_sig.is_some() && sig.pq_sig.is_empty() {
+            // Classical Ed25519 leg is retired; reject classical-only or lingering Ed25519 signatures.
+            if sig.ed25519_sig.is_some() {
                 return Err(AegisError::ErrModeLocked);
             }
             verify_mldsa_leg(env, sig.pq_alg, &signers.mldsa_pk, digest, &sig.pq_sig)?;

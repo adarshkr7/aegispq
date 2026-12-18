@@ -2,15 +2,21 @@ use soroban_sdk::{
     auth::{ContractContext, InvokerContractAuthEntry, SubContractInvocation},
     contractclient, contracttype, symbol_short, token, vec,
     xdr::ToXdr,
-    Address, BytesN, Env, IntoVal, Symbol,
+    Address, BytesN, Env, IntoVal, Symbol, Vec,
 };
 
 use crate::adapters::verify_hybrid_auth_core;
 use crate::error::AegisError;
 use crate::events::{emit_chan_open, emit_chan_reclaim, emit_chan_topup};
-use crate::muxed::compute_domain_digest;
+use crate::muxed::{
+    check_and_record_bucket_spend, check_bucket_cap_read_only, compute_channel_open_payload_hash,
+    compute_channel_topup_payload_hash, compute_domain_digest_v2, credit_bucket_balance,
+    debit_bucket_balance, get_bucket_balance, get_total_allocated_balance, mark_nonce_used,
+    validate_sig_window, verify_vault_outflow_delta, DOMAIN_TAG_ACTION_AUTH,
+};
 use crate::state::{
-    BucketCap, ChannelFundingPolicy, DataKey, HybridSignature, PolicyConfig, SignerSet,
+    extend_persistent_ttl, set_persistent_extended, BucketCap, ChannelFundingPolicy, ChannelRecord,
+    DataKey, HybridSignature, PolicyConfig, SignerSet,
 };
 
 pub const BUCKET_INFERENCE_ID: u64 = 103;
@@ -53,27 +59,49 @@ pub trait OneWayChannel {
     fn close_start(env: &Env);
     fn refund(env: &Env);
     fn balance(env: &Env) -> i128;
+    fn deposited(env: &Env) -> i128;
     fn withdrawn(env: &Env) -> i128;
+    fn from(env: &Env) -> Address;
+    fn to(env: &Env) -> Address;
+    fn token(env: &Env) -> Address;
 }
 
+/// Pure read-only check verifying FleetBeacon registration/unpaused status and target bucket status.
+/// Performs zero storage writes and zero TTL extensions.
+pub fn ensure_fleet_and_bucket_active_read_only(
+    env: &Env,
+    fleet_beacon: &Address,
+    mux_id: u64,
+) -> Result<(), AegisError> {
+    let vs = FleetBeaconViewClient::new(env, fleet_beacon)
+        .try_get_vault_state(&env.current_contract_address())
+        .map_err(|_| AegisError::ErrFleetVetoed)?
+        .map_err(|_| AegisError::ErrFleetVetoed)?;
+    if !vs.registered || vs.paused {
+        return Err(AegisError::ErrFleetVetoed);
+    }
+
+    let bucket_key = DataKey::Bucket(mux_id);
+    let bucket: BucketCap = env
+        .storage()
+        .persistent()
+        .get(&bucket_key)
+        .ok_or(AegisError::ErrBucketNotConfigured)?;
+    if bucket.quarantined {
+        return Err(AegisError::ErrBucketQuarantined);
+    }
+    Ok(())
+}
+
+/// Verifies FleetBeacon registration/unpaused status and target bucket existence/unquarantined status,
+/// then renews the bucket entry TTL for mutating operations.
 pub fn ensure_fleet_and_bucket_active(
     env: &Env,
     fleet_beacon: &Address,
     mux_id: u64,
 ) -> Result<(), AegisError> {
-    let vs = FleetBeaconViewClient::new(env, fleet_beacon).get_vault_state(&env.current_contract_address());
-    if vs.paused {
-        return Err(AegisError::ErrFleetVetoed);
-    }
-    if let Some(bucket) = env
-        .storage()
-        .persistent()
-        .get::<_, BucketCap>(&DataKey::Bucket(mux_id))
-    {
-        if bucket.quarantined {
-            return Err(AegisError::ErrBucketQuarantined);
-        }
-    }
+    ensure_fleet_and_bucket_active_read_only(env, fleet_beacon, mux_id)?;
+    extend_persistent_ttl(env, &DataKey::Bucket(mux_id));
     Ok(())
 }
 
@@ -81,18 +109,34 @@ pub fn configure_channel_policy_inner(
     env: &Env,
     token: Address,
     channel_factory: Address,
+    allowed_recipients: Vec<Address>,
     budget_ceiling: i128,
     refund_waiting_period: u32,
 ) -> Result<(), AegisError> {
-    if budget_ceiling <= 0 {
+    if budget_ceiling <= 0 || refund_waiting_period == 0 {
         return Err(AegisError::ErrInvalidAmount);
     }
+    if allowed_recipients.is_empty() {
+        return Err(AegisError::ErrRecipientDenied);
+    }
+
     let existing: Option<ChannelFundingPolicy> =
         env.storage().persistent().get(&DataKey::ChannelPolicy);
     let updated = match existing {
         Some(mut prev) => {
+            if prev.active_channel.is_some()
+                && (prev.token != token
+                    || prev.channel_factory != channel_factory
+                    || prev.refund_waiting_period != refund_waiting_period)
+            {
+                return Err(AegisError::ErrChannelActive);
+            }
+            if budget_ceiling < prev.funded_total {
+                return Err(AegisError::ErrInvalidAmount);
+            }
             prev.token = token;
             prev.channel_factory = channel_factory;
+            prev.allowed_recipients = allowed_recipients;
             prev.budget_ceiling = budget_ceiling;
             prev.refund_waiting_period = refund_waiting_period;
             prev
@@ -100,18 +144,19 @@ pub fn configure_channel_policy_inner(
         None => ChannelFundingPolicy {
             token,
             channel_factory,
+            allowed_recipients,
             budget_ceiling,
             funded_total: 0,
             reclaimed_total: 0,
             active_channel: None,
+            active_channel_funded: 0,
+            active_channel_exposure: 0,
             session_commitment_key: None,
             recipient: None,
             refund_waiting_period,
         },
     };
-    env.storage()
-        .persistent()
-        .set(&DataKey::ChannelPolicy, &updated);
+    set_persistent_extended(env, &DataKey::ChannelPolicy, &updated);
     Ok(())
 }
 
@@ -127,6 +172,9 @@ pub fn open_inference_channel_inner(
     sig: &HybridSignature,
     session_key_pk: Option<BytesN<32>>,
 ) -> Result<Address, AegisError> {
+    if config.is_demo_fault_only {
+        return Err(AegisError::ErrInvalidOracleConfig);
+    }
     if session_key_pk.is_some() {
         return Err(AegisError::ErrPqEscalationRequired);
     }
@@ -135,6 +183,9 @@ pub fn open_inference_channel_inner(
     }
     if initial_deposit <= 0 {
         return Err(AegisError::ErrInvalidAmount);
+    }
+    if commitment_key == BytesN::from_array(env, &[0u8; 32]) {
+        return Err(AegisError::ErrInvalidPayloadLen);
     }
 
     ensure_fleet_and_bucket_active(env, &config.fleet_beacon, BUCKET_INFERENCE_ID)?;
@@ -149,6 +200,31 @@ pub fn open_inference_channel_inner(
         return Err(AegisError::ErrChannelActive);
     }
 
+    let mut recipient_allowed = false;
+    for r in policy.allowed_recipients.iter() {
+        if r == to {
+            recipient_allowed = true;
+            break;
+        }
+    }
+    if !recipient_allowed {
+        return Err(AegisError::ErrRecipientDenied);
+    }
+
+    // Commitment key must be freshly provisioned for this channel and distinct from governance/session keys.
+    if signers.ed25519_pk.as_ref() == Some(&commitment_key)
+        || env
+            .storage()
+            .persistent()
+            .has(&DataKey::SessionKey(commitment_key.clone()))
+        || env
+            .storage()
+            .persistent()
+            .has(&DataKey::UsedCommitmentKey(commitment_key.clone()))
+    {
+        return Err(AegisError::ErrKeyAlreadyUsed);
+    }
+
     let next_funded = policy
         .funded_total
         .checked_add(initial_deposit)
@@ -157,21 +233,49 @@ pub fn open_inference_channel_inner(
         return Err(AegisError::ErrBucketCapExceeded);
     }
 
-    let digest = compute_domain_digest(
+    check_bucket_cap_read_only(env, BUCKET_INFERENCE_ID, config.epoch, initial_deposit)?;
+    if get_bucket_balance(env, BUCKET_INFERENCE_ID, &policy.token) < initial_deposit {
+        return Err(AegisError::ErrInsufficientBucketBalance);
+    }
+
+    let rem_ttl = validate_sig_window(env, sig)?;
+    let expected_payload_hash = compute_channel_open_payload_hash(
         env,
+        &policy.token,
+        &policy.channel_factory,
+        &salt,
+        &to,
+        &commitment_key,
+        initial_deposit,
+        policy.refund_waiting_period,
+        BUCKET_INFERENCE_ID,
+        &session_key_pk,
+    );
+    if sig.payload_hash != expected_payload_hash {
+        return Err(AegisError::ErrInvalidActionPayload);
+    }
+
+    let digest = compute_domain_digest_v2(
+        env,
+        DOMAIN_TAG_ACTION_AUTH,
         BUCKET_INFERENCE_ID,
         config.epoch,
         sig.nonce,
-        &sig.payload_hash,
+        sig.valid_until_ledger,
+        &expected_payload_hash,
     );
     let nonce_key = DataKey::UsedNonce(digest.clone());
     if env.storage().persistent().has(&nonce_key) {
         return Err(AegisError::ErrReplayOrStaleEpoch);
     }
     verify_hybrid_auth_core(env, config, signers, &digest, sig)?;
-    env.storage().persistent().set(&nonce_key, &true);
+
+    mark_nonce_used(env, &digest, rem_ttl);
+    check_and_record_bucket_spend(env, BUCKET_INFERENCE_ID, config.epoch, initial_deposit)?;
+    debit_bucket_balance(env, BUCKET_INFERENCE_ID, &policy.token, initial_deposit)?;
 
     let vault_addr = env.current_contract_address();
+    let before_bal = token::Client::new(env, &policy.token).balance(&vault_addr);
     let deployment_salt: BytesN<32> = env
         .crypto()
         .sha256(&DeploymentSaltPreimage(vault_addr.clone(), salt.clone()).to_xdr(env))
@@ -210,8 +314,6 @@ pub fn open_inference_channel_inner(
         },
         sub_invocations: vec![env, token_transfer_sub],
     });
-    // Direct `channel_factory::open` auth from `vault_addr` is implicit for direct callees;
-    // authorize the nested `channel::__constructor` -> `token::transfer` sub-chain.
     env.authorize_as_current_contract(vec![env, ctor_sub]);
 
     let deployed = ChannelFactoryClient::new(env, &policy.channel_factory).open(
@@ -223,19 +325,51 @@ pub fn open_inference_channel_inner(
         &initial_deposit,
         &policy.refund_waiting_period,
     );
+    if deployed != expected_channel {
+        return Err(AegisError::ErrInvalidChannelState);
+    }
+
+    verify_vault_outflow_delta(env, &policy.token, before_bal, initial_deposit)?;
+    let chan = OneWayChannelClient::new(env, &deployed);
+    if chan.from() != vault_addr
+        || chan.to() != to
+        || chan.token() != policy.token
+        || chan.balance() != initial_deposit
+    {
+        return Err(AegisError::ErrInvalidChannelState);
+    }
+
+    let record = ChannelRecord {
+        token: policy.token.clone(),
+        recipient: to.clone(),
+        commitment_key: commitment_key.clone(),
+        funded: initial_deposit,
+        reclaimed: 0,
+        closed: false,
+    };
 
     policy.funded_total = next_funded;
     policy.active_channel = Some(deployed.clone());
+    policy.active_channel_funded = initial_deposit;
+    policy.active_channel_exposure = initial_deposit;
     policy.session_commitment_key = Some(commitment_key.clone());
     policy.recipient = Some(to);
-    env.storage()
-        .persistent()
-        .set(&DataKey::ChannelPolicy, &policy);
-    env.storage()
-        .persistent()
-        .set(&DataKey::ApprovedChannel(deployed.clone()), &true);
 
-    emit_chan_open(env, BUCKET_INFERENCE_ID, deployed.clone(), initial_deposit, commitment_key);
+    set_persistent_extended(env, &DataKey::ChannelPolicy, &policy);
+    set_persistent_extended(env, &DataKey::ApprovedChannel(deployed.clone()), &record);
+    set_persistent_extended(
+        env,
+        &DataKey::UsedCommitmentKey(commitment_key.clone()),
+        &deployed,
+    );
+
+    emit_chan_open(
+        env,
+        BUCKET_INFERENCE_ID,
+        deployed.clone(),
+        initial_deposit,
+        commitment_key,
+    );
     Ok(deployed)
 }
 
@@ -249,7 +383,9 @@ pub fn top_up_inference_channel_inner(
     sig: &HybridSignature,
     session_key_pk: Option<BytesN<32>>,
 ) -> Result<(), AegisError> {
-    // Disallow unilateral agent/session top-ups unconditionally: must escalate to Hybrid PQ quorum.
+    if config.is_demo_fault_only {
+        return Err(AegisError::ErrInvalidOracleConfig);
+    }
     if session_key_pk.is_some() {
         return Err(AegisError::ErrPqEscalationRequired);
     }
@@ -272,6 +408,16 @@ pub fn top_up_inference_channel_inner(
         return Err(AegisError::ErrChannelNotFound);
     }
 
+    let chan_key = DataKey::ApprovedChannel(channel_addr.clone());
+    let mut record: ChannelRecord = env
+        .storage()
+        .persistent()
+        .get(&chan_key)
+        .ok_or(AegisError::ErrChannelNotFound)?;
+    if record.closed {
+        return Err(AegisError::ErrChannelNotFound);
+    }
+
     let next_funded = policy
         .funded_total
         .checked_add(additional_amount)
@@ -280,21 +426,45 @@ pub fn top_up_inference_channel_inner(
         return Err(AegisError::ErrBucketCapExceeded);
     }
 
-    let digest = compute_domain_digest(
+    check_bucket_cap_read_only(env, BUCKET_INFERENCE_ID, config.epoch, additional_amount)?;
+    if get_bucket_balance(env, BUCKET_INFERENCE_ID, &policy.token) < additional_amount {
+        return Err(AegisError::ErrInsufficientBucketBalance);
+    }
+
+    let rem_ttl = validate_sig_window(env, sig)?;
+    let expected_payload_hash = compute_channel_topup_payload_hash(
         env,
+        &channel_addr,
+        &policy.token,
+        additional_amount,
+        BUCKET_INFERENCE_ID,
+        &session_key_pk,
+    );
+    if sig.payload_hash != expected_payload_hash {
+        return Err(AegisError::ErrInvalidActionPayload);
+    }
+
+    let digest = compute_domain_digest_v2(
+        env,
+        DOMAIN_TAG_ACTION_AUTH,
         BUCKET_INFERENCE_ID,
         config.epoch,
         sig.nonce,
-        &sig.payload_hash,
+        sig.valid_until_ledger,
+        &expected_payload_hash,
     );
     let nonce_key = DataKey::UsedNonce(digest.clone());
     if env.storage().persistent().has(&nonce_key) {
         return Err(AegisError::ErrReplayOrStaleEpoch);
     }
     verify_hybrid_auth_core(env, config, signers, &digest, sig)?;
-    env.storage().persistent().set(&nonce_key, &true);
+
+    mark_nonce_used(env, &digest, rem_ttl);
+    check_and_record_bucket_spend(env, BUCKET_INFERENCE_ID, config.epoch, additional_amount)?;
+    debit_bucket_balance(env, BUCKET_INFERENCE_ID, &policy.token, additional_amount)?;
 
     let vault_addr = env.current_contract_address();
+    let before_bal = token::Client::new(env, &policy.token).balance(&vault_addr);
     let transfer_sub = InvokerContractAuthEntry::Contract(SubContractInvocation {
         context: ContractContext {
             contract: policy.token.clone(),
@@ -308,31 +478,42 @@ pub fn top_up_inference_channel_inner(
         },
         sub_invocations: vec![env],
     });
-    // Direct `channel::top_up` auth is implicit for direct callee; authorize its nested `token::transfer`.
     env.authorize_as_current_contract(vec![env, transfer_sub]);
 
     OneWayChannelClient::new(env, &channel_addr).top_up(&additional_amount);
+    verify_vault_outflow_delta(env, &policy.token, before_bal, additional_amount)?;
 
     policy.funded_total = next_funded;
-    env.storage()
-        .persistent()
-        .set(&DataKey::ChannelPolicy, &policy);
+    policy.active_channel_funded = policy
+        .active_channel_funded
+        .checked_add(additional_amount)
+        .ok_or(AegisError::ErrBucketCapExceeded)?;
+    policy.active_channel_exposure = policy
+        .active_channel_exposure
+        .checked_add(additional_amount)
+        .ok_or(AegisError::ErrBucketCapExceeded)?;
+    record.funded = record
+        .funded
+        .checked_add(additional_amount)
+        .ok_or(AegisError::ErrBucketCapExceeded)?;
+
+    set_persistent_extended(env, &DataKey::ChannelPolicy, &policy);
+    set_persistent_extended(env, &chan_key, &record);
     emit_chan_topup(env, BUCKET_INFERENCE_ID, channel_addr, additional_amount);
     Ok(())
 }
 
 /// Initiates `close_start()` on `one-way-channel` so unspent USDC can be reclaimed
-/// after `refund_waiting_period` ledgers even if the server fails to call `close`.
+/// after `refund_waiting_period` ledgers. Remains operational even while paused.
 pub fn start_channel_reclaim_inner(env: &Env, channel_addr: Address) -> Result<(), AegisError> {
-    if !env
-        .storage()
-        .persistent()
-        .has(&DataKey::ApprovedChannel(channel_addr.clone()))
-    {
+    let chan_key = DataKey::ApprovedChannel(channel_addr.clone());
+    if !env.storage().persistent().has(&chan_key) {
         return Err(AegisError::ErrChannelNotFound);
     }
 
     OneWayChannelClient::new(env, &channel_addr).close_start();
+    extend_persistent_ttl(env, &chan_key);
+    extend_persistent_ttl(env, &DataKey::ChannelPolicy);
     emit_chan_reclaim(
         env,
         BUCKET_INFERENCE_ID,
@@ -344,7 +525,8 @@ pub fn start_channel_reclaim_inner(env: &Env, channel_addr: Address) -> Result<(
 }
 
 /// Calls `refund()` on `one-way-channel` once `CloseEffectiveAtLedger` has elapsed,
-/// pulling remaining USDC back into `AegisVault`.
+/// pulling remaining USDC back into `AegisVault` and crediting Bucket #103's balance.
+/// Remains operational even while paused.
 pub fn finish_channel_refund_inner(env: &Env, channel_addr: Address) -> Result<i128, AegisError> {
     let mut policy: ChannelFundingPolicy = env
         .storage()
@@ -352,31 +534,56 @@ pub fn finish_channel_refund_inner(env: &Env, channel_addr: Address) -> Result<i
         .get(&DataKey::ChannelPolicy)
         .ok_or(AegisError::ErrBucketNotConfigured)?;
 
-    if !env
+    let chan_key = DataKey::ApprovedChannel(channel_addr.clone());
+    let mut record: ChannelRecord = env
         .storage()
         .persistent()
-        .has(&DataKey::ApprovedChannel(channel_addr.clone()))
-    {
-        return Err(AegisError::ErrChannelNotFound);
-    }
+        .get(&chan_key)
+        .ok_or(AegisError::ErrChannelNotFound)?;
 
-    let tc = token::Client::new(env, &policy.token);
     let vault_addr = env.current_contract_address();
-    let before = tc.balance(&vault_addr);
-
     let chan = OneWayChannelClient::new(env, &channel_addr);
-    chan.refund();
-
-    let after = tc.balance(&vault_addr);
-    let delta = after.saturating_sub(before);
-    policy.reclaimed_total = policy.reclaimed_total.saturating_add(delta);
-    if chan.balance() == 0 && policy.active_channel.as_ref() == Some(&channel_addr) {
-        policy.active_channel = None;
+    if chan.from() != vault_addr || chan.token() != record.token {
+        return Err(AegisError::ErrInvalidChannelState);
     }
-    env.storage()
-        .persistent()
-        .set(&DataKey::ChannelPolicy, &policy);
 
+    let tc = token::Client::new(env, &record.token);
+    let before = tc.balance(&vault_addr);
+    chan.refund();
+    let after = tc.balance(&vault_addr);
+
+    let delta = after
+        .checked_sub(before)
+        .ok_or(AegisError::ErrInvalidChannelState)?;
+    if delta < 0
+        || record
+            .reclaimed
+            .checked_add(delta)
+            .map_or(true, |tot| tot > record.funded)
+    {
+        return Err(AegisError::ErrInvalidChannelState);
+    }
+
+    if delta > 0 {
+        credit_bucket_balance(env, BUCKET_INFERENCE_ID, &record.token, delta)?;
+        record.reclaimed = record.reclaimed.saturating_add(delta);
+        policy.reclaimed_total = policy.reclaimed_total.saturating_add(delta);
+    }
+
+    let rem_balance = chan.balance();
+    if rem_balance == 0 {
+        record.closed = true;
+        if policy.active_channel.as_ref() == Some(&channel_addr) {
+            policy.active_channel = None;
+            policy.active_channel_funded = 0;
+            policy.active_channel_exposure = 0;
+        }
+    } else if policy.active_channel.as_ref() == Some(&channel_addr) {
+        policy.active_channel_exposure = rem_balance;
+    }
+
+    set_persistent_extended(env, &DataKey::ChannelPolicy, &policy);
+    set_persistent_extended(env, &chan_key, &record);
     emit_chan_reclaim(
         env,
         BUCKET_INFERENCE_ID,
@@ -387,8 +594,9 @@ pub fn finish_channel_refund_inner(env: &Env, channel_addr: Address) -> Result<i
     Ok(delta)
 }
 
-/// Reconciles Bucket #103 state after the recipient calls `channel::close(amount, sig)` and
-/// `one-way-channel` executes its best-effort `try_transfer` refund to `AegisVault`.
+/// Reconciles Bucket #103 state after the recipient calls `channel::close(amount, sig)`.
+/// Uses per-channel `ChannelRecord` accounting and verifies vault token surplus before crediting.
+/// Remains operational even while paused.
 pub fn reconcile_closed_channel_inner(env: &Env, channel_addr: Address) -> Result<i128, AegisError> {
     let mut policy: ChannelFundingPolicy = env
         .storage()
@@ -396,36 +604,82 @@ pub fn reconcile_closed_channel_inner(env: &Env, channel_addr: Address) -> Resul
         .get(&DataKey::ChannelPolicy)
         .ok_or(AegisError::ErrBucketNotConfigured)?;
 
-    if !env
+    let chan_key = DataKey::ApprovedChannel(channel_addr.clone());
+    let mut record: ChannelRecord = env
         .storage()
         .persistent()
-        .has(&DataKey::ApprovedChannel(channel_addr.clone()))
+        .get(&chan_key)
+        .ok_or(AegisError::ErrChannelNotFound)?;
+
+    let vault_addr = env.current_contract_address();
+    let chan = OneWayChannelClient::new(env, &channel_addr);
+    if chan.from() != vault_addr
+        || chan.token() != record.token
+        || chan.to() != record.recipient
     {
-        return Err(AegisError::ErrChannelNotFound);
+        return Err(AegisError::ErrInvalidChannelState);
     }
 
-    let chan = OneWayChannelClient::new(env, &channel_addr);
     let rem_balance = chan.balance();
     let withdrawn = chan.withdrawn();
-    let theoretical_refund = policy
-        .funded_total
-        .saturating_sub(withdrawn)
-        .saturating_sub(rem_balance)
-        .saturating_sub(policy.reclaimed_total);
+    // Real `stellar-experimental/one-way-channel` defines `deposited() == balance() + withdrawn()`,
+    // so refunded amounts drop off `deposited()` after `close()` or `refund()`.
+    let reported_deposited = chan.deposited();
+    let accounted_sum = rem_balance
+        .checked_add(withdrawn)
+        .ok_or(AegisError::ErrInvalidChannelState)?;
+    if withdrawn < 0
+        || rem_balance < 0
+        || withdrawn > record.funded
+        || reported_deposited != accounted_sum
+    {
+        return Err(AegisError::ErrInvalidChannelState);
+    }
 
-    if rem_balance == 0 && policy.active_channel.as_ref() == Some(&channel_addr) {
-        policy.active_channel = None;
-        policy.reclaimed_total = policy.reclaimed_total.saturating_add(theoretical_refund.max(0));
-        env.storage()
-            .persistent()
-            .set(&DataKey::ChannelPolicy, &policy);
+    if rem_balance == 0 && !record.closed {
+        let expected_refund = record
+            .funded
+            .checked_sub(withdrawn)
+            .and_then(|v| v.checked_sub(record.reclaimed))
+            .ok_or(AegisError::ErrInvalidChannelState)?;
+        if expected_refund < 0 {
+            return Err(AegisError::ErrInvalidChannelState);
+        }
+
+        if expected_refund > 0 {
+            let actual_bal = token::Client::new(env, &record.token).balance(&vault_addr);
+            let total_alloc = get_total_allocated_balance(env, &record.token);
+            let unallocated = actual_bal
+                .checked_sub(total_alloc)
+                .ok_or(AegisError::ErrInvalidChannelState)?;
+            if unallocated < expected_refund {
+                return Err(AegisError::ErrInvalidChannelState);
+            }
+            credit_bucket_balance(env, BUCKET_INFERENCE_ID, &record.token, expected_refund)?;
+            record.reclaimed = record.reclaimed.saturating_add(expected_refund);
+            policy.reclaimed_total = policy.reclaimed_total.saturating_add(expected_refund);
+        }
+
+        record.closed = true;
+        if policy.active_channel.as_ref() == Some(&channel_addr) {
+            policy.active_channel = None;
+            policy.active_channel_funded = 0;
+            policy.active_channel_exposure = 0;
+        }
+        set_persistent_extended(env, &DataKey::ChannelPolicy, &policy);
+        set_persistent_extended(env, &chan_key, &record);
         emit_chan_reclaim(
             env,
             BUCKET_INFERENCE_ID,
             channel_addr,
             symbol_short!("closed"),
-            theoretical_refund.max(0),
+            expected_refund,
         );
+    } else if policy.active_channel.as_ref() == Some(&channel_addr) {
+        policy.active_channel_exposure = rem_balance;
+        set_persistent_extended(env, &DataKey::ChannelPolicy, &policy);
+        extend_persistent_ttl(env, &chan_key);
     }
+
     Ok(rem_balance)
 }

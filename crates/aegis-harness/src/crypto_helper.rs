@@ -89,6 +89,7 @@ impl DemoSignerBundle {
         mux_id: u64,
         policy_epoch: u64,
         nonce: u64,
+        valid_until_ledger: u32,
         payload_hash: BytesN<32>,
         digest: &BytesN<32>,
         include_ed25519: bool,
@@ -98,6 +99,7 @@ impl DemoSignerBundle {
             mux_id,
             policy_epoch,
             nonce,
+            valid_until_ledger,
             payload_hash,
             ed25519_sig: if include_ed25519 {
                 Some(self.sign_ed25519(env, digest))

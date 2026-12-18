@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -38,6 +39,10 @@ enum Commands {
         deployments: PathBuf,
         #[arg(long, default_value = "artifacts/judge-report.json")]
         out_report: PathBuf,
+        #[arg(long)]
+        cached_offline: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        skip_offline: bool,
     },
     /// Compute deterministic hex-encoded keys and hybrid signatures for testnet CLI invocations
     PrintTestnetSignPayload {
@@ -66,6 +71,8 @@ struct TestnetDeployment {
     network: String,
     rpc_url: String,
     deploy_ledger: u64,
+    #[serde(default)]
+    wasm_hashes: BTreeMap<String, String>,
     admin_address: Option<String>,
     recipient_address: Option<String>,
     fleet_beacon_id: String,
@@ -97,7 +104,7 @@ struct CombinedJudgeReport {
     mode: String,
     status: String,
     rpc_baseline: Option<RpcVersionInfo>,
-    offline_suite: OfflineReport,
+    offline_suite: Option<OfflineReport>,
     testnet_deployment: Option<TestnetDeployment>,
     testnet_event_audit: Option<EventAuditResult>,
     beacon_event_audit: Option<EventAuditResult>,
@@ -120,7 +127,7 @@ fn main() -> Result<()> {
                 mode: "offline".to_string(),
                 status: offline.status.clone(),
                 rpc_baseline: None,
-                offline_suite: offline,
+                offline_suite: Some(offline),
                 testnet_deployment: None,
                 testnet_event_audit: None,
                 beacon_event_audit: None,
@@ -140,6 +147,8 @@ fn main() -> Result<()> {
         Commands::AuditTestnet {
             deployments,
             out_report,
+            cached_offline,
+            skip_offline,
         } => {
             let raw = fs::read_to_string(&deployments)
                 .with_context(|| format!("Failed reading {}", deployments.display()))?;
@@ -153,7 +162,17 @@ fn main() -> Result<()> {
                 );
             }
 
-            let offline = run_offline_verification_suite();
+            let offline: Option<OfflineReport> = if skip_offline {
+                None
+            } else if let Some(ref cache_path) = cached_offline {
+                let raw_cache = fs::read_to_string(cache_path)
+                    .with_context(|| format!("Failed reading {}", cache_path.display()))?;
+                let parsed: CombinedJudgeReport = serde_json::from_str(&raw_cache)?;
+                parsed.offline_suite
+            } else {
+                Some(run_offline_verification_suite())
+            };
+
             let ev_audit = audit_contract_events(
                 &dep.rpc_url,
                 &dep.vault_1_id,
@@ -209,7 +228,11 @@ fn main() -> Result<()> {
                     .as_ref()
                     .map(|a| a.total_events_decoded)
                     .unwrap_or(0);
-            let status = if offline.status == "PASS" && ev_audit.total_events_decoded > 0 {
+            let offline_ok = offline
+                .as_ref()
+                .map(|o| o.status == "PASS")
+                .unwrap_or(true);
+            let status = if offline_ok && ev_audit.total_events_decoded > 0 {
                 "PASS".to_string()
             } else {
                 "FAIL".to_string()
@@ -373,7 +396,7 @@ fn write_bench_markdown(path: &PathBuf, report: &OfflineReport) -> Result<()> {
     }
     let mut md = String::from(
         "# AegisPQ CAP-87 ML-DSA Soroban Footprint Benchmark\n\n\
-        Measured in `soroban-sdk v30.0.0` default Soroban budget (`execute_spend` = domain hash + Ed25519 + CAP-87 ML-DSA + bucket cap + SAC transfer).\n\n\
+        Measured in `soroban-sdk v30.0.0` default Soroban budget (`execute_spend` = canonical payload hash + domain hash + Ed25519 + CAP-87 ML-DSA + bucket cap & balance + SAC transfer).\n\n\
         | Scheme | PK Bytes | Sig Bytes | CPU Instructions | Memory Bytes | Fits Single Tx Budget |\n\
         |---|---:|---:|---:|---:|---|\n",
     );

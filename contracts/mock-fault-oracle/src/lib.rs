@@ -27,6 +27,8 @@ pub struct MockFaultOracle;
 impl MockFaultOracle {
     pub fn init(env: Env, admin: Address, price_e8: i128, timestamp: u64) {
         if !env.storage().instance().has(&MockKey::Admin) {
+            admin.require_auth();
+            assert!(price_e8 > 0 && timestamp > 0, "invalid quote");
             env.storage().instance().set(&MockKey::Admin, &admin);
             env.storage()
                 .instance()
@@ -37,6 +39,7 @@ impl MockFaultOracle {
     pub fn set_quote(env: Env, price_e8: i128, timestamp: u64) {
         let admin: Address = env.storage().instance().get(&MockKey::Admin).unwrap();
         admin.require_auth();
+        assert!(price_e8 > 0 && timestamp > 0, "invalid quote");
         env.storage()
             .instance()
             .set(&MockKey::Quote, &SimQuote { price_e8, timestamp });

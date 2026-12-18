@@ -20,25 +20,35 @@ use soroban_sdk::{
 
 use crate::adapters::{validate_pq_pubkey, verify_hybrid_auth_core};
 use crate::bridge::{
-    audit_cross_chain_attempt_inner, execute_cross_chain_bridge_inner,
-    receive_cctp_inbound_inner, sync_cross_chain_policy_inner,
+    audit_cross_chain_attempt_inner, build_cctp_hook_data, compute_window_bucket_width,
+    evaluate_sliding_window, execute_cross_chain_bridge_inner, receive_cctp_inbound_inner,
+    sync_cross_chain_policy_inner,
 };
 use crate::channel_guard::{
-    configure_channel_policy_inner, finish_channel_refund_inner, open_inference_channel_inner,
-    reconcile_closed_channel_inner, start_channel_reclaim_inner, top_up_inference_channel_inner,
+    configure_channel_policy_inner, ensure_fleet_and_bucket_active, finish_channel_refund_inner,
+    open_inference_channel_inner, reconcile_closed_channel_inner, start_channel_reclaim_inner,
+    top_up_inference_channel_inner, BeaconVaultState, FleetBeaconViewClient, BUCKET_INFERENCE_ID,
 };
 use crate::error::AegisError;
 use crate::events::{
-    emit_auth_deny, emit_bucket_lock, emit_fleet_tick, emit_key_enrolled, emit_mode_adv,
-    emit_oracle_chk, emit_spend_ok,
+    emit_auth_deny, emit_bucket_dep, emit_bucket_lock, emit_fleet_tick, emit_key_enrolled,
+    emit_mode_adv, emit_oracle_chk, emit_spend_ok,
 };
-use crate::muxed::{check_and_record_bucket_spend, compute_domain_digest, validate_muxed_target};
-use crate::oracle_guard::evaluate_oracle_guard;
+use crate::muxed::{
+    check_and_record_bucket_spend, check_bucket_cap_read_only, compute_bridge_payload_hash,
+    compute_channel_open_payload_hash, compute_channel_topup_payload_hash,
+    compute_domain_digest_v2, compute_policy_sync_payload_hash, compute_spend_payload_hash,
+    credit_bucket_balance, debit_bucket_balance, get_bucket_balance,
+    get_total_allocated_balance, mark_nonce_used, validate_muxed_target, validate_sig_window,
+    verify_vault_outflow_delta, DOMAIN_TAG_ACTION_AUTH, DOMAIN_TAG_CHECK_AUTH,
+};
+use crate::oracle_guard::{check_oracle_guard_if_configured, validate_oracle_policy_config};
 use crate::session::{enroll_session_key_inner, revoke_session_key_inner};
 use crate::state::{
-    AgentSessionKey, AlgId, BridgeRail, BucketCap, ChannelFundingPolicy, CrossChainPolicy,
-    DataKey, HybridSignature, MigrationMode, OracleGuardPolicy, PolicyConfig, RollingWindowState,
-    SignerSet,
+    extend_instance_ttl, extend_persistent_ttl, set_persistent_extended, AgentSessionKey, AlgId,
+    BridgeRail, BucketCap, ChannelFundingPolicy, ChannelRecord, CrossChainPolicy, DataKey,
+    HybridSignature, MigrationMode, OracleGuardPolicy, PolicyConfig, SignerSet,
+    SlidingWindowState, WindowBucketEntry,
 };
 
 #[contract]
@@ -56,10 +66,12 @@ impl AegisVault {
         fleet_beacon: Address,
         sunset_ts: u64,
         timelock_ledgers: u32,
+        is_demo_fault_only: bool,
     ) -> Result<(), AegisError> {
         if env.storage().instance().has(&DataKey::Policy) {
             return Err(AegisError::AlreadyInitialized);
         }
+        admin.require_auth();
 
         validate_pq_pubkey(mldsa_alg, &mldsa_pk)?;
 
@@ -71,6 +83,8 @@ impl AegisVault {
             pinned_wasm_hash: None,
             sunset_ts,
             timelock_ledgers,
+            is_demo_fault_only,
+            oracle_configured: false,
         };
         let fp: BytesN<32> = env.crypto().sha256(&mldsa_pk).into();
         let signers = SignerSet {
@@ -81,7 +95,8 @@ impl AegisVault {
         };
 
         env.storage().instance().set(&DataKey::Policy, &config);
-        env.storage().persistent().set(&DataKey::Signers, &signers);
+        extend_instance_ttl(&env);
+        set_persistent_extended(&env, &DataKey::Signers, &signers);
 
         emit_key_enrolled(&env, mldsa_alg as u32, config.epoch, fp);
         Ok(())
@@ -130,7 +145,8 @@ impl AegisVault {
 
         config.epoch = config.epoch.saturating_add(1);
         env.storage().instance().set(&DataKey::Policy, &config);
-        env.storage().persistent().set(&DataKey::Signers, &signers);
+        extend_instance_ttl(&env);
+        set_persistent_extended(&env, &DataKey::Signers, &signers);
 
         emit_key_enrolled(&env, alg_id as u32, config.epoch, fp);
         Ok(config.epoch)
@@ -156,10 +172,13 @@ impl AegisVault {
         if target_mode >= MigrationMode::PqOnly {
             let mut signers = Self::load_signers(&env)?;
             signers.ed25519_pk = None;
-            env.storage().persistent().set(&DataKey::Signers, &signers);
+            set_persistent_extended(&env, &DataKey::Signers, &signers);
+        } else {
+            extend_persistent_ttl(&env, &DataKey::Signers);
         }
 
         env.storage().instance().set(&DataKey::Policy, &config);
+        extend_instance_ttl(&env);
         emit_mode_adv(&env, prev_mode, target_mode as u32, config.epoch);
         Ok(target_mode)
     }
@@ -169,6 +188,7 @@ impl AegisVault {
         mux_id: u64,
         max_per_tx: i128,
         epoch_cap: i128,
+        require_muxed_recipient: bool,
     ) -> Result<(), AegisError> {
         let config = Self::load_policy(&env)?;
         config.admin.require_auth();
@@ -177,16 +197,25 @@ impl AegisVault {
             return Err(AegisError::ErrInvalidAmount);
         }
 
-        let cap = BucketCap {
-            max_per_tx,
-            epoch_cap,
-            spent_in_epoch: 0,
-            last_reset_epoch: config.epoch,
-            quarantined: false,
+        let key = DataKey::Bucket(mux_id);
+        let cap = match env.storage().persistent().get::<_, BucketCap>(&key) {
+            Some(mut prev) => {
+                // Preserve spent_in_epoch and quarantined flags across limit updates.
+                prev.max_per_tx = max_per_tx;
+                prev.epoch_cap = epoch_cap;
+                prev.require_muxed_recipient = require_muxed_recipient;
+                prev
+            }
+            None => BucketCap {
+                max_per_tx,
+                epoch_cap,
+                spent_in_epoch: 0,
+                last_reset_epoch: config.epoch,
+                quarantined: false,
+                require_muxed_recipient,
+            },
         };
-        env.storage()
-            .persistent()
-            .set(&DataKey::Bucket(mux_id), &cap);
+        set_persistent_extended(&env, &key, &cap);
         Ok(())
     }
 
@@ -201,10 +230,105 @@ impl AegisVault {
             .get(&key)
             .ok_or(AegisError::ErrBucketNotConfigured)?;
         cap.quarantined = true;
-        env.storage().persistent().set(&key, &cap);
+        set_persistent_extended(&env, &key, &cap);
 
         emit_bucket_lock(&env, mux_id, reason_code);
         Ok(())
+    }
+
+    pub fn unfreeze_bucket(env: Env, mux_id: u64) -> Result<(), AegisError> {
+        let config = Self::load_policy(&env)?;
+        config.admin.require_auth();
+
+        let key = DataKey::Bucket(mux_id);
+        let mut cap: BucketCap = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(AegisError::ErrBucketNotConfigured)?;
+        cap.quarantined = false;
+        set_persistent_extended(&env, &key, &cap);
+        Ok(())
+    }
+
+    /// Authenticated deposit path into a specific CAP-84 bucket's per-token balance ledger.
+    pub fn deposit_to_bucket(
+        env: Env,
+        mux_id: u64,
+        token: Address,
+        from: Address,
+        amount: i128,
+    ) -> Result<i128, AegisError> {
+        let config = Self::load_policy(&env)?;
+        if config.is_demo_fault_only {
+            return Err(AegisError::ErrInvalidOracleConfig);
+        }
+        from.require_auth();
+        if amount <= 0 {
+            return Err(AegisError::ErrInvalidAmount);
+        }
+
+        let bucket: BucketCap = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Bucket(mux_id))
+            .ok_or(AegisError::ErrBucketNotConfigured)?;
+        if bucket.quarantined {
+            return Err(AegisError::ErrBucketQuarantined);
+        }
+
+        let vault_addr = env.current_contract_address();
+        let tc = token::Client::new(&env, &token);
+        let before = tc.balance(&vault_addr);
+        tc.transfer(&from, &vault_addr, &amount);
+        let after = tc.balance(&vault_addr);
+        let delta = after
+            .checked_sub(before)
+            .ok_or(AegisError::ErrInvalidAmount)?;
+        if delta <= 0 {
+            return Err(AegisError::ErrInvalidAmount);
+        }
+
+        let new_bal = credit_bucket_balance(&env, mux_id, &token, delta)?;
+        extend_persistent_ttl(&env, &DataKey::Bucket(mux_id));
+        emit_bucket_dep(&env, mux_id, token, delta);
+        Ok(new_bal)
+    }
+
+    /// Explicitly allocates pre-existing or unsolicited vault tokens (`actual - total_allocated`)
+    /// to a configured bucket. Unsolicited direct transfers are never credited silently.
+    pub fn allocate_unallocated_to_bucket(
+        env: Env,
+        mux_id: u64,
+        token: Address,
+        amount: i128,
+    ) -> Result<i128, AegisError> {
+        let config = Self::load_policy(&env)?;
+        config.admin.require_auth();
+        if config.is_demo_fault_only {
+            return Err(AegisError::ErrInvalidOracleConfig);
+        }
+        let bucket: BucketCap = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Bucket(mux_id))
+            .ok_or(AegisError::ErrBucketNotConfigured)?;
+        if bucket.quarantined {
+            return Err(AegisError::ErrBucketQuarantined);
+        }
+
+        let new_bal = credit_bucket_balance(&env, mux_id, &token, amount)?;
+        extend_persistent_ttl(&env, &DataKey::Bucket(mux_id));
+        emit_bucket_dep(&env, mux_id, token, amount);
+        Ok(new_bal)
+    }
+
+    pub fn get_bucket_balance(env: Env, mux_id: u64, token: Address) -> i128 {
+        get_bucket_balance(&env, mux_id, &token)
+    }
+
+    pub fn get_total_allocated(env: Env, token: Address) -> i128 {
+        get_total_allocated_balance(&env, &token)
     }
 
     pub fn execute_spend(
@@ -217,14 +341,60 @@ impl AegisVault {
     ) -> Result<(), AegisError> {
         let config = Self::load_policy(&env)?;
         let signers = Self::load_signers(&env)?;
+        if config.is_demo_fault_only {
+            return Err(AegisError::ErrInvalidOracleConfig);
+        }
 
         if sig.mux_id != mux_id {
             return Err(AegisError::ErrMuxMismatch);
         }
 
-        let recipient_addr = validate_muxed_target(&recipient, mux_id)?;
-        let digest =
-            compute_domain_digest(&env, mux_id, config.epoch, sig.nonce, &sig.payload_hash);
+        ensure_fleet_and_bucket_active(&env, &config.fleet_beacon, mux_id)?;
+
+        // When Bucket #103 has ChannelPolicy configured, enforce that #103 funds
+        // can only flow to allowlisted channel recipients via open/top_up.
+        if mux_id == BUCKET_INFERENCE_ID
+            && env.storage().persistent().has(&DataKey::ChannelPolicy)
+        {
+            return Err(AegisError::ErrChannelActive);
+        }
+
+        let bucket: BucketCap = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Bucket(mux_id))
+            .ok_or(AegisError::ErrBucketNotConfigured)?;
+        let recipient_addr = validate_muxed_target(&recipient, mux_id, bucket.require_muxed_recipient)?;
+
+        check_bucket_cap_read_only(&env, mux_id, config.epoch, amount)?;
+        if get_bucket_balance(&env, mux_id, &token) < amount {
+            return Err(AegisError::ErrInsufficientBucketBalance);
+        }
+
+        let cc_opt: Option<CrossChainPolicy> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::CrossChainPolicy(mux_id));
+        if let Some(ref cc_policy) = cc_opt {
+            let _ = evaluate_sliding_window(&env, mux_id, cc_policy, amount, false)?;
+        }
+
+        let rem_ttl = validate_sig_window(&env, &sig)?;
+        let expected_payload_hash =
+            compute_spend_payload_hash(&env, &token, &recipient, mux_id, amount);
+        if sig.payload_hash != expected_payload_hash {
+            return Err(AegisError::ErrInvalidActionPayload);
+        }
+
+        let digest = compute_domain_digest_v2(
+            &env,
+            DOMAIN_TAG_ACTION_AUTH,
+            mux_id,
+            config.epoch,
+            sig.nonce,
+            sig.valid_until_ledger,
+            &expected_payload_hash,
+        );
 
         let nonce_key = DataKey::UsedNonce(digest.clone());
         if env.storage().persistent().has(&nonce_key) {
@@ -232,49 +402,70 @@ impl AegisVault {
         }
 
         verify_hybrid_auth_core(&env, &config, &signers, &digest, &sig)?;
+
+        mark_nonce_used(&env, &digest, rem_ttl);
         check_and_record_bucket_spend(&env, mux_id, config.epoch, amount)?;
+        if let Some(ref cc_policy) = cc_opt {
+            let _ = evaluate_sliding_window(&env, mux_id, cc_policy, amount, true)?;
+        }
+        debit_bucket_balance(&env, mux_id, &token, amount)?;
 
-        env.storage().persistent().set(&nonce_key, &true);
-
-        token::Client::new(&env, &token).transfer(
-            &env.current_contract_address(),
-            &recipient_addr,
-            &amount,
-        );
+        let vault_addr = env.current_contract_address();
+        let before_bal = token::Client::new(&env, &token).balance(&vault_addr);
+        token::Client::new(&env, &token).transfer(&vault_addr, &recipient_addr, &amount);
+        verify_vault_outflow_delta(&env, &token, before_bal, amount)?;
 
         emit_spend_ok(&env, mux_id, amount, config.epoch, sig.nonce);
         Ok(())
     }
 
-    /// Non-reverting audit probe used to emit durable `v1/auth_deny` telemetry on-chain
-    /// when demonstrating blocked attacks, while `execute_spend` and `__check_auth` strictly revert.
+    /// Strictly read-only audit probe used to emit `v1/auth_deny` telemetry on blocked
+    /// spend attempts without modifying balances, quotas, nonces, or policy storage.
     pub fn audit_rejected_attempt(
         env: Env,
+        token: Address,
+        recipient: MuxedAddress,
         mux_id: u64,
+        amount: i128,
         sig: HybridSignature,
     ) -> Result<u32, AegisError> {
         let config = Self::load_policy(&env)?;
         let signers = Self::load_signers(&env)?;
 
-        if sig.mux_id != mux_id {
-            let code = AegisError::ErrMuxMismatch as u32;
-            emit_auth_deny(&env, code, mux_id, config.epoch);
-            return Ok(code);
-        }
+        let check = (|| -> Result<(), AegisError> {
+            if sig.mux_id != mux_id {
+                return Err(AegisError::ErrMuxMismatch);
+            }
+            ensure_fleet_and_bucket_active(&env, &config.fleet_beacon, mux_id)?;
+            let bucket: BucketCap = env
+                .storage()
+                .persistent()
+                .get(&DataKey::Bucket(mux_id))
+                .ok_or(AegisError::ErrBucketNotConfigured)?;
+            let _ = validate_muxed_target(&recipient, mux_id, bucket.require_muxed_recipient)?;
+            check_bucket_cap_read_only(&env, mux_id, config.epoch, amount)?;
+            let _ = validate_sig_window(&env, &sig)?;
+            let expected_payload_hash =
+                compute_spend_payload_hash(&env, &token, &recipient, mux_id, amount);
+            if sig.payload_hash != expected_payload_hash {
+                return Err(AegisError::ErrInvalidActionPayload);
+            }
+            let digest = compute_domain_digest_v2(
+                &env,
+                DOMAIN_TAG_ACTION_AUTH,
+                mux_id,
+                config.epoch,
+                sig.nonce,
+                sig.valid_until_ledger,
+                &expected_payload_hash,
+            );
+            if env.storage().persistent().has(&DataKey::UsedNonce(digest.clone())) {
+                return Err(AegisError::ErrReplayOrStaleEpoch);
+            }
+            verify_hybrid_auth_core(&env, &config, &signers, &digest, &sig)
+        })();
 
-        let digest =
-            compute_domain_digest(&env, mux_id, config.epoch, sig.nonce, &sig.payload_hash);
-        if env
-            .storage()
-            .persistent()
-            .has(&DataKey::UsedNonce(digest.clone()))
-        {
-            let code = AegisError::ErrReplayOrStaleEpoch as u32;
-            emit_auth_deny(&env, code, mux_id, config.epoch);
-            return Ok(code);
-        }
-
-        match verify_hybrid_auth_core(&env, &config, &signers, &digest, &sig) {
+        match check {
             Ok(()) => Ok(0),
             Err(err) => {
                 let code = err as u32;
@@ -294,9 +485,8 @@ impl AegisVault {
 
         config.pinned_wasm_hash = Some(pin_wasm_hash);
         env.storage().instance().set(&DataKey::Policy, &config);
-        env.storage()
-            .persistent()
-            .set(&DataKey::VetoedVersion(proposed_version), &true);
+        extend_instance_ttl(&env);
+        set_persistent_extended(&env, &DataKey::VetoedVersion(proposed_version), &true);
 
         emit_fleet_tick(
             &env,
@@ -315,6 +505,9 @@ impl AegisVault {
         let config = Self::load_policy(&env)?;
         config.fleet_beacon.require_auth();
 
+        // When invoked by FleetBeacon::dispatch_vault_upgrades, FleetBeacon has already verified
+        // registration, pause, timelock, and beacon-side veto/pinning; avoid calling back into
+        // FleetBeacon (cross-contract reentrancy is forbidden by Soroban) while enforcing local vetoes/pins.
         if env
             .storage()
             .persistent()
@@ -326,6 +519,7 @@ impl AegisVault {
 
         env.deployer()
             .update_current_contract(ContractExecutable::Wasm(new_wasm_hash));
+        extend_instance_ttl(&env);
         emit_fleet_tick(
             &env,
             symbol_short!("upgraded"),
@@ -343,11 +537,20 @@ impl AegisVault {
             return Err(AegisError::ErrFleetVetoed);
         }
 
+        let vs: BeaconVaultState = FleetBeaconViewClient::new(&env, &config.fleet_beacon)
+            .try_get_vault_state(&env.current_contract_address())
+            .map_err(|_| AegisError::ErrFleetVetoed)?
+            .map_err(|_| AegisError::ErrFleetVetoed)?;
+        if !vs.registered || vs.paused || vs.pinned_wasm_hash.is_some() {
+            return Err(AegisError::ErrFleetVetoed);
+        }
+
         env.deployer()
             .update_current_contract(ContractExecutable::ExternalRef(ContractExecutableRef {
                 owner: config.fleet_beacon,
                 tag,
             }));
+        extend_instance_ttl(&env);
         emit_fleet_tick(
             &env,
             symbol_short!("shared"),
@@ -357,18 +560,210 @@ impl AegisVault {
         Ok(())
     }
 
-    pub fn compute_spend_digest(
+    /// Proactively renews instance and critical persistent storage TTLs without altering state,
+    /// including `ApprovedChannel` recovery records and `UsedCommitmentKey` for the active channel.
+    pub fn bump_vault_ttl(
+        env: Env,
+        mux_ids: Vec<u64>,
+        tokens: Vec<Address>,
+    ) -> Result<(), AegisError> {
+        let _ = Self::load_policy(&env)?;
+        extend_instance_ttl(&env);
+        extend_persistent_ttl(&env, &DataKey::Signers);
+        extend_persistent_ttl(&env, &DataKey::ChannelPolicy);
+        extend_persistent_ttl(&env, &DataKey::OraclePolicy);
+
+        if let Some(ch_pol) = env
+            .storage()
+            .persistent()
+            .get::<_, ChannelFundingPolicy>(&DataKey::ChannelPolicy)
+        {
+            if let Some(active_ch) = ch_pol.active_channel {
+                let rec_key = DataKey::ApprovedChannel(active_ch);
+                extend_persistent_ttl(&env, &rec_key);
+                if let Some(rec) = env.storage().persistent().get::<_, ChannelRecord>(&rec_key) {
+                    extend_persistent_ttl(&env, &DataKey::UsedCommitmentKey(rec.commitment_key));
+                }
+            }
+        }
+
+        for mux_id in mux_ids.iter() {
+            extend_persistent_ttl(&env, &DataKey::Bucket(mux_id));
+            extend_persistent_ttl(&env, &DataKey::CrossChainPolicy(mux_id));
+            extend_persistent_ttl(&env, &DataKey::SlidingWindow(mux_id));
+            for tok in tokens.iter() {
+                extend_persistent_ttl(&env, &DataKey::BucketBalance(mux_id, tok.clone()));
+                extend_persistent_ttl(&env, &DataKey::TotalAllocatedBalance(tok));
+            }
+        }
+        Ok(())
+    }
+
+    /// Renews TTL on explicit `ApprovedChannel` recovery records and their commitment-key tombstones.
+    pub fn bump_channel_ttl(env: Env, channels: Vec<Address>) -> Result<(), AegisError> {
+        let _ = Self::load_policy(&env)?;
+        extend_persistent_ttl(&env, &DataKey::ChannelPolicy);
+        for ch in channels.iter() {
+            let rec_key = DataKey::ApprovedChannel(ch);
+            extend_persistent_ttl(&env, &rec_key);
+            if let Some(rec) = env.storage().persistent().get::<_, ChannelRecord>(&rec_key) {
+                extend_persistent_ttl(&env, &DataKey::UsedCommitmentKey(rec.commitment_key));
+            }
+        }
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Canonical Payload Hash & Auth Digest Helpers (View Functions)
+    // -------------------------------------------------------------------------
+
+    pub fn compute_spend_payload_hash(
+        env: Env,
+        token: Address,
+        recipient: MuxedAddress,
+        mux_id: u64,
+        amount: i128,
+    ) -> BytesN<32> {
+        compute_spend_payload_hash(&env, &token, &recipient, mux_id, amount)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_chan_open_payload_hash(
+        env: Env,
+        token: Address,
+        channel_factory: Address,
+        salt: BytesN<32>,
+        to: Address,
+        commitment_key: BytesN<32>,
+        initial_deposit: i128,
+        refund_waiting_period: u32,
+        mux_id: u64,
+        session_key_pk: Option<BytesN<32>>,
+    ) -> BytesN<32> {
+        compute_channel_open_payload_hash(
+            &env,
+            &token,
+            &channel_factory,
+            &salt,
+            &to,
+            &commitment_key,
+            initial_deposit,
+            refund_waiting_period,
+            mux_id,
+            &session_key_pk,
+        )
+    }
+
+    pub fn compute_chan_topup_payload_hash(
+        env: Env,
+        channel_addr: Address,
+        token: Address,
+        additional_amount: i128,
+        mux_id: u64,
+        session_key_pk: Option<BytesN<32>>,
+    ) -> BytesN<32> {
+        compute_channel_topup_payload_hash(
+            &env,
+            &channel_addr,
+            &token,
+            additional_amount,
+            mux_id,
+            &session_key_pk,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_bridge_payload_hash(
+        env: Env,
+        rail: BridgeRail,
+        burn_token: Address,
+        amount: i128,
+        max_fee: i128,
+        destination_domain: u32,
+        recipient_hash: BytesN<32>,
+        mux_id: u64,
+        policy_epoch: u64,
+        nonce: u64,
+        session_key_pk: Option<BytesN<32>>,
+    ) -> BytesN<32> {
+        let vault_addr = env.current_contract_address();
+        let dest_caller = BytesN::from_array(&env, &[0u8; 32]);
+        let hook_data = build_cctp_hook_data(&env, &vault_addr, mux_id, policy_epoch, nonce);
+        compute_bridge_payload_hash(
+            &env,
+            rail,
+            &burn_token,
+            amount,
+            max_fee,
+            destination_domain,
+            &recipient_hash,
+            &dest_caller,
+            &hook_data,
+            mux_id,
+            &session_key_pk,
+        )
+    }
+
+    pub fn compute_sync_payload_hash(
+        env: Env,
+        endpoint: Address,
+        dst_eid: u32,
+        policy_hash: BytesN<32>,
+        options: Bytes,
+        mux_id: u64,
+        session_key_pk: Option<BytesN<32>>,
+    ) -> BytesN<32> {
+        compute_policy_sync_payload_hash(
+            &env,
+            &endpoint,
+            dst_eid,
+            &policy_hash,
+            &options,
+            mux_id,
+            &session_key_pk,
+        )
+    }
+
+    pub fn compute_auth_digest(
         env: Env,
         mux_id: u64,
         policy_epoch: u64,
         nonce: u64,
+        valid_until_ledger: u32,
         payload_hash: BytesN<32>,
     ) -> BytesN<32> {
-        compute_domain_digest(&env, mux_id, policy_epoch, nonce, &payload_hash)
+        compute_domain_digest_v2(
+            &env,
+            DOMAIN_TAG_ACTION_AUTH,
+            mux_id,
+            policy_epoch,
+            nonce,
+            valid_until_ledger,
+            &payload_hash,
+        )
+    }
+
+    pub fn compute_check_auth_digest(
+        env: Env,
+        mux_id: u64,
+        policy_epoch: u64,
+        nonce: u64,
+        valid_until_ledger: u32,
+        payload_hash: BytesN<32>,
+    ) -> BytesN<32> {
+        compute_domain_digest_v2(
+            &env,
+            DOMAIN_TAG_CHECK_AUTH,
+            mux_id,
+            policy_epoch,
+            nonce,
+            valid_until_ledger,
+            &payload_hash,
+        )
     }
 
     pub fn get_policy(env: Env) -> Result<PolicyConfig, AegisError> {
-        Self::load_policy(&env)
+        Self::load_policy_read_only(&env)
     }
 
     pub fn get_bucket(env: Env, mux_id: u64) -> Result<BucketCap, AegisError> {
@@ -392,6 +787,7 @@ impl AegisVault {
         env: Env,
         token: Address,
         channel_factory: Address,
+        allowed_recipients: Vec<Address>,
         budget_ceiling: i128,
         refund_waiting_period: u32,
     ) -> Result<(), AegisError> {
@@ -401,6 +797,7 @@ impl AegisVault {
             &env,
             token,
             channel_factory,
+            allowed_recipients,
             budget_ceiling,
             refund_waiting_period,
         )
@@ -474,6 +871,22 @@ impl AegisVault {
             .ok_or(AegisError::ErrBucketNotConfigured)
     }
 
+    pub fn get_channel_record(env: Env, channel_addr: Address) -> Result<ChannelRecord, AegisError> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::ApprovedChannel(channel_addr))
+            .ok_or(AegisError::ErrChannelNotFound)
+    }
+
+    pub fn get_channel_exposure(env: Env) -> Result<i128, AegisError> {
+        let policy: ChannelFundingPolicy = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ChannelPolicy)
+            .ok_or(AegisError::ErrBucketNotConfigured)?;
+        Ok(policy.active_channel_exposure)
+    }
+
     // -------------------------------------------------------------------------
     // Gate 2: App-Layer P27 Session Keys & Cross-Chain Treasury Router (#102)
     // -------------------------------------------------------------------------
@@ -486,7 +899,8 @@ impl AegisVault {
     ) -> Result<(), AegisError> {
         let config = Self::load_policy(&env)?;
         config.admin.require_auth();
-        enroll_session_key_inner(&env, mux_id, pubkey, valid_until_ledger)
+        let signers = Self::load_signers(&env)?;
+        enroll_session_key_inner(&env, &signers, mux_id, pubkey, valid_until_ledger)
     }
 
     pub fn revoke_session_key(env: Env, pubkey: BytesN<32>) -> Result<(), AegisError> {
@@ -509,12 +923,45 @@ impl AegisVault {
     ) -> Result<(), AegisError> {
         let config = Self::load_policy(&env)?;
         config.admin.require_auth();
-        if policy.max_per_tx <= 0 || policy.rolling_window_cap < policy.max_per_tx {
+        if config.is_demo_fault_only {
+            return Err(AegisError::ErrInvalidOracleConfig);
+        }
+        if !env.storage().persistent().has(&DataKey::Bucket(mux_id)) {
+            return Err(AegisError::ErrBucketNotConfigured);
+        }
+        if policy.window_ledgers == 0
+            || policy.max_per_tx <= 0
+            || policy.window_cap < policy.max_per_tx
+            || policy.pq_escalation_threshold < 0
+        {
             return Err(AegisError::ErrInvalidAmount);
         }
-        env.storage()
-            .persistent()
-            .set(&DataKey::CrossChainPolicy(mux_id), &policy);
+        if policy.allowed_domains.is_empty() {
+            return Err(AegisError::ErrDomainDenied);
+        }
+        if policy.allowed_recipients.is_empty() {
+            return Err(AegisError::ErrRecipientDenied);
+        }
+        let zero_32 = BytesN::from_array(&env, &[0u8; 32]);
+        for r in policy.allowed_recipients.iter() {
+            if r == zero_32 {
+                return Err(AegisError::ErrRecipientDenied);
+            }
+        }
+
+        let win_key = DataKey::SlidingWindow(mux_id);
+        if !env.storage().persistent().has(&win_key) {
+            let init_win = SlidingWindowState {
+                window_ledgers: policy.window_ledgers,
+                bucket_width: compute_window_bucket_width(policy.window_ledgers),
+                buckets: Vec::<WindowBucketEntry>::new(&env),
+                total_in_window: 0,
+            };
+            set_persistent_extended(&env, &win_key, &init_win);
+        } else {
+            extend_persistent_ttl(&env, &win_key);
+        }
+        set_persistent_extended(&env, &DataKey::CrossChainPolicy(mux_id), &policy);
         Ok(())
     }
 
@@ -525,14 +972,11 @@ impl AegisVault {
             .ok_or(AegisError::ErrBucketNotConfigured)
     }
 
-    pub fn get_rolling_window(env: Env, mux_id: u64) -> RollingWindowState {
+    pub fn get_sliding_window(env: Env, mux_id: u64) -> Result<SlidingWindowState, AegisError> {
         env.storage()
             .persistent()
-            .get(&DataKey::RollingWindow(mux_id))
-            .unwrap_or(RollingWindowState {
-                window_start_ledger: env.ledger().sequence(),
-                spent_in_window: 0,
-            })
+            .get(&DataKey::SlidingWindow(mux_id))
+            .ok_or(AegisError::ErrBucketNotConfigured)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -573,7 +1017,8 @@ impl AegisVault {
         message: Bytes,
         attestation: Bytes,
     ) -> Result<i128, AegisError> {
-        receive_cctp_inbound_inner(&env, mux_id, token, message, attestation)
+        let config = Self::load_policy(&env)?;
+        receive_cctp_inbound_inner(&env, &config, mux_id, token, message, attestation)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -608,12 +1053,14 @@ impl AegisVault {
         mux_id: u64,
         destination_domain: u32,
         recipient_hash: BytesN<32>,
+        burn_token: Address,
         amount: i128,
+        max_fee: i128,
         sig: HybridSignature,
         session_key_pk: Option<BytesN<32>>,
     ) -> Result<u32, AegisError> {
-        let config = Self::load_policy(&env)?;
-        let signers = Self::load_signers(&env)?;
+        let config = Self::load_policy_read_only(&env)?;
+        let signers = Self::load_signers_read_only(&env)?;
         Ok(audit_cross_chain_attempt_inner(
             &env,
             &config,
@@ -622,7 +1069,9 @@ impl AegisVault {
             mux_id,
             destination_domain,
             recipient_hash,
+            burn_token,
             amount,
+            max_fee,
             &sig,
             session_key_pk,
         ))
@@ -633,9 +1082,14 @@ impl AegisVault {
     // -------------------------------------------------------------------------
 
     pub fn configure_oracle_guard(env: Env, policy: OracleGuardPolicy) -> Result<(), AegisError> {
-        let config = Self::load_policy(&env)?;
+        let mut config = Self::load_policy(&env)?;
         config.admin.require_auth();
-        env.storage().persistent().set(&DataKey::OraclePolicy, &policy);
+        validate_oracle_policy_config(&env, config.is_demo_fault_only, &policy)?;
+
+        config.oracle_configured = policy.enabled;
+        env.storage().instance().set(&DataKey::Policy, &config);
+        extend_instance_ttl(&env);
+        set_persistent_extended(&env, &DataKey::OraclePolicy, &policy);
         Ok(())
     }
 
@@ -647,16 +1101,17 @@ impl AegisVault {
     }
 
     pub fn probe_oracle_guard(env: Env) -> Result<u32, AegisError> {
-        let policy: OracleGuardPolicy = env
-            .storage()
-            .persistent()
-            .get(&DataKey::OraclePolicy)
-            .ok_or(AegisError::ErrBucketNotConfigured)?;
-        match evaluate_oracle_guard(&env, &policy) {
-            Ok((p1, p2, bps)) => {
+        let config = Self::load_policy_read_only(&env)?;
+        let policy: Option<OracleGuardPolicy> = env.storage().persistent().get(&DataKey::OraclePolicy);
+        if policy.is_none() && !config.oracle_configured {
+            return Err(AegisError::ErrBucketNotConfigured);
+        }
+        match check_oracle_guard_if_configured(&env, &config, policy) {
+            Ok(Some((p1, p2, bps))) => {
                 emit_oracle_chk(&env, true, 0, p1, p2, bps);
                 Ok(0)
             }
+            Ok(None) => Ok(0),
             Err(err) => {
                 let code = err as u32;
                 emit_oracle_chk(&env, false, code, 0, 0, 0);
@@ -665,18 +1120,31 @@ impl AegisVault {
         }
     }
 
-    fn load_policy(env: &Env) -> Result<PolicyConfig, AegisError> {
+    fn load_policy_read_only(env: &Env) -> Result<PolicyConfig, AegisError> {
         env.storage()
             .instance()
             .get(&DataKey::Policy)
             .ok_or(AegisError::NotInitialized)
     }
 
-    fn load_signers(env: &Env) -> Result<SignerSet, AegisError> {
+    fn load_signers_read_only(env: &Env) -> Result<SignerSet, AegisError> {
         env.storage()
             .persistent()
             .get(&DataKey::Signers)
             .ok_or(AegisError::NotInitialized)
+    }
+
+    fn load_policy(env: &Env) -> Result<PolicyConfig, AegisError> {
+        let cfg = Self::load_policy_read_only(env)?;
+        extend_instance_ttl(env);
+        Ok(cfg)
+    }
+
+    fn load_signers(env: &Env) -> Result<SignerSet, AegisError> {
+        let key = DataKey::Signers;
+        let signers = Self::load_signers_read_only(env)?;
+        extend_persistent_ttl(env, &key);
+        Ok(signers)
     }
 }
 
@@ -690,29 +1158,48 @@ impl CustomAccountInterface for AegisVault {
         env: Env,
         signature_payload: Hash<32>,
         signature: Self::Signature,
-        _auth_contexts: Vec<Context>,
+        auth_contexts: Vec<Context>,
     ) -> Result<(), Self::Error> {
         let config = Self::load_policy(&env)?;
+        if config.is_demo_fault_only {
+            return Err(AegisError::ErrInvalidOracleConfig);
+        }
         let signers = Self::load_signers(&env)?;
-        let raw_digest = BytesN::from_array(&env, &signature_payload.to_array());
+        let vault_addr = env.current_contract_address();
 
-        if let Some(bucket) = env
-            .storage()
-            .persistent()
-            .get::<_, BucketCap>(&DataKey::Bucket(signature.mux_id))
-        {
-            if bucket.quarantined {
-                return Err(AegisError::ErrBucketQuarantined);
+        // Restrict custom-account authorization strictly to self-governance contexts on this vault.
+        // External token transfers, channel operations, and bridge calls MUST route through
+        // vault entry points (which enforce bucket balances, caps, allowlists, and oracle guards).
+        if auth_contexts.is_empty() {
+            return Err(AegisError::ErrUnauthorized);
+        }
+        for ctx in auth_contexts.iter() {
+            match ctx {
+                Context::Contract(cc) => {
+                    if cc.contract != vault_addr {
+                        return Err(AegisError::ErrUnauthorized);
+                    }
+                }
+                _ => return Err(AegisError::ErrUnauthorized),
             }
         }
 
-        // Bind signature payload into domain-separated digest and enforce
-        // muxed bucket & epoch domain separation in __check_auth as well.
-        let expected_digest = compute_domain_digest(
+        ensure_fleet_and_bucket_active(&env, &config.fleet_beacon, signature.mux_id)?;
+
+        let rem_ttl = validate_sig_window(&env, &signature)?;
+        let raw_digest = BytesN::from_array(&env, &signature_payload.to_array());
+        if signature.payload_hash != raw_digest {
+            return Err(AegisError::ErrInvalidActionPayload);
+        }
+
+        // Distinct domain tag guarantees __check_auth signatures cannot replay into direct vault calls.
+        let expected_digest = compute_domain_digest_v2(
             &env,
+            DOMAIN_TAG_CHECK_AUTH,
             signature.mux_id,
             config.epoch,
             signature.nonce,
+            signature.valid_until_ledger,
             &raw_digest,
         );
         let nonce_key = DataKey::UsedNonce(expected_digest.clone());
@@ -721,7 +1208,7 @@ impl CustomAccountInterface for AegisVault {
         }
 
         verify_hybrid_auth_core(&env, &config, &signers, &expected_digest, &signature)?;
-        env.storage().persistent().set(&nonce_key, &true);
+        mark_nonce_used(&env, &expected_digest, rem_ttl);
         Ok(())
     }
 }

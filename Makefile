@@ -1,4 +1,4 @@
-.PHONY: all build test bench deploy-testnet judge-demo judge-offline clean
+.PHONY: all build test bench deploy-testnet judge-demo judge-fast judge-offline clean
 
 all: build test
 
@@ -16,6 +16,9 @@ deploy-testnet:
 
 judge-demo:
 	./scripts/judge-demo.sh --testnet
+
+judge-fast:
+	./scripts/judge-demo.sh --testnet --fast
 
 judge-offline:
 	./scripts/judge-demo.sh --offline

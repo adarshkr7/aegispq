@@ -3,11 +3,37 @@
 pub mod events;
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, symbol_short, Address, BytesN, Env,
-    String, Vec,
+    contract, contractclient, contracterror, contractimpl, contracttype, symbol_short, Address,
+    BytesN, Env, String, Vec,
 };
 
+#[contractclient(name = "ManagedVaultClient")]
+pub trait ManagedVault {
+    fn apply_fleet_upgrade(env: &Env, proposed_version: u64, new_wasm_hash: BytesN<32>);
+}
+
 use crate::events::{emit_fleet_tick, emit_vault_pause};
+
+const INSTANCE_TTL_THRESHOLD: u32 = 100_000;
+const INSTANCE_TTL_EXTEND_TO: u32 = 500_000;
+const PERSISTENT_TTL_THRESHOLD: u32 = 100_000;
+const PERSISTENT_TTL_EXTEND_TO: u32 = 500_000;
+
+fn extend_beacon_instance_ttl(env: &Env) {
+    env.storage()
+        .instance()
+        .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
+}
+
+fn set_beacon_persistent_extended<K, V>(env: &Env, key: &K, val: &V)
+where
+    K: soroban_sdk::IntoVal<Env, soroban_sdk::Val>,
+    V: soroban_sdk::IntoVal<Env, soroban_sdk::Val>,
+{
+    let st = env.storage().persistent();
+    st.set(key, val);
+    st.extend_ttl(key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND_TO);
+}
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -16,9 +42,10 @@ pub enum BeaconError {
     AlreadyInitialized = 1,
     NotInitialized = 2,
     ErrTimelockActive = 5,
+    ErrFleetVetoed = 17,
     ErrVaultNotRegistered = 18,
     ErrNoPendingUpgrade = 19,
-    ErrFleetVetoed = 17,
+    ErrAlreadyRegistered = 20,
 }
 
 #[contracttype]
@@ -72,6 +99,7 @@ impl FleetBeacon {
         if env.storage().instance().has(&BeaconKey::Config) {
             return Err(BeaconError::AlreadyInitialized);
         }
+        admin.require_auth();
 
         let cfg = BeaconConfig {
             admin,
@@ -80,6 +108,7 @@ impl FleetBeacon {
             min_timelock_ledgers,
         };
         env.storage().instance().set(&BeaconKey::Config, &cfg);
+        extend_beacon_instance_ttl(&env);
         emit_fleet_tick(&env, symbol_short!("init"), 1, env.ledger().sequence());
         Ok(())
     }
@@ -88,6 +117,11 @@ impl FleetBeacon {
         let cfg = Self::load_config(&env)?;
         cfg.admin.require_auth();
 
+        let key = BeaconKey::Vault(vault);
+        if env.storage().persistent().has(&key) {
+            return Err(BeaconError::ErrAlreadyRegistered);
+        }
+
         let vs = VaultState {
             registered: true,
             paused: false,
@@ -95,9 +129,7 @@ impl FleetBeacon {
             vetoed_version: 0,
             pinned_wasm_hash: None,
         };
-        env.storage()
-            .persistent()
-            .set(&BeaconKey::Vault(vault), &vs);
+        set_beacon_persistent_extended(&env, &key, &vs);
         Ok(())
     }
 
@@ -126,6 +158,7 @@ impl FleetBeacon {
             executed: false,
         };
         env.storage().instance().set(&BeaconKey::Pending, &pending);
+        extend_beacon_instance_ttl(&env);
         emit_fleet_tick(&env, symbol_short!("queued"), next_version, activation);
         Ok(next_version)
     }
@@ -137,7 +170,6 @@ impl FleetBeacon {
         pin_wasm_hash: Option<BytesN<32>>,
     ) -> Result<(), BeaconError> {
         let cfg = Self::load_config(&env)?;
-        // Either the vault steward/admin or fleet admin can record an opt-out veto during timelock.
         cfg.admin.require_auth();
 
         let key = BeaconKey::Vault(vault);
@@ -149,7 +181,7 @@ impl FleetBeacon {
 
         vs.vetoed_version = veto_version;
         vs.pinned_wasm_hash = pin_wasm_hash;
-        env.storage().persistent().set(&key, &vs);
+        set_beacon_persistent_extended(&env, &key, &vs);
 
         emit_fleet_tick(
             &env,
@@ -175,7 +207,7 @@ impl FleetBeacon {
             .get(&key)
             .ok_or(BeaconError::ErrVaultNotRegistered)?;
         vs.paused = paused;
-        env.storage().persistent().set(&key, &vs);
+        set_beacon_persistent_extended(&env, &key, &vs);
 
         emit_vault_pause(&env, vault, paused);
         Ok(())
@@ -186,6 +218,8 @@ impl FleetBeacon {
         target_vaults: Vec<Address>,
     ) -> Result<u32, BeaconError> {
         let mut cfg = Self::load_config(&env)?;
+        cfg.admin.require_auth();
+
         let mut pending: PendingUpgrade = env
             .storage()
             .instance()
@@ -214,7 +248,7 @@ impl FleetBeacon {
                     && vs.pinned_wasm_hash.is_none()
                 {
                     vs.effective_version = pending.target_version;
-                    env.storage().persistent().set(&key, &vs);
+                    set_beacon_persistent_extended(&env, &key, &vs);
                     updated = updated.saturating_add(1);
                 }
             }
@@ -222,6 +256,7 @@ impl FleetBeacon {
 
         env.storage().instance().set(&BeaconKey::Config, &cfg);
         env.storage().instance().set(&BeaconKey::Pending, &pending);
+        extend_beacon_instance_ttl(&env);
         emit_fleet_tick(
             &env,
             symbol_short!("active"),
@@ -231,8 +266,61 @@ impl FleetBeacon {
         Ok(updated)
     }
 
+    /// Executes an end-to-end timelocked upgrade across eligible registered vaults by
+    /// invoking `apply_fleet_upgrade` directly on each non-paused, non-vetoed, unpinned vault.
+    pub fn dispatch_vault_upgrades(
+        env: Env,
+        target_vaults: Vec<Address>,
+    ) -> Result<u32, BeaconError> {
+        let mut cfg = Self::load_config(&env)?;
+        cfg.admin.require_auth();
+
+        let mut pending: PendingUpgrade = env
+            .storage()
+            .instance()
+            .get(&BeaconKey::Pending)
+            .ok_or(BeaconError::ErrNoPendingUpgrade)?;
+
+        if env.ledger().sequence() < pending.activation_ledger {
+            return Err(BeaconError::ErrTimelockActive);
+        }
+
+        cfg.fleet_version = pending.target_version;
+        cfg.shared_wasm_hash = pending.new_wasm_hash.clone();
+        pending.executed = true;
+
+        let mut updated: u32 = 0;
+        for vault in target_vaults.iter() {
+            let key = BeaconKey::Vault(vault.clone());
+            if let Some(mut vs) = env.storage().persistent().get::<_, VaultState>(&key) {
+                if !vs.paused
+                    && vs.vetoed_version != pending.target_version
+                    && vs.pinned_wasm_hash.is_none()
+                    && vs.effective_version < pending.target_version
+                {
+                    ManagedVaultClient::new(&env, &vault)
+                        .apply_fleet_upgrade(&pending.target_version, &pending.new_wasm_hash);
+                    vs.effective_version = pending.target_version;
+                    set_beacon_persistent_extended(&env, &key, &vs);
+                    updated = updated.saturating_add(1);
+                }
+            }
+        }
+
+        env.storage().instance().set(&BeaconKey::Config, &cfg);
+        env.storage().instance().set(&BeaconKey::Pending, &pending);
+        extend_beacon_instance_ttl(&env);
+        emit_fleet_tick(
+            &env,
+            symbol_short!("dispat"),
+            cfg.fleet_version,
+            env.ledger().sequence(),
+        );
+        Ok(updated)
+    }
+
     /// Publishes an uploaded Wasm hash into a CAP-85 `ExecutableRefs` persistent tag
-    /// once the timelock has elapsed, atomically upgrading non-vetoed ExternalRef vaults.
+    /// strictly matching a queued/activated upgrade whose timelock has elapsed.
     pub fn publish_shared_executable_ref(
         env: Env,
         tag: String,
@@ -240,16 +328,21 @@ impl FleetBeacon {
     ) -> Result<(), BeaconError> {
         let cfg = Self::load_config(&env)?;
         cfg.admin.require_auth();
-        if let Some(pending) = env
+
+        let pending: PendingUpgrade = env
             .storage()
             .instance()
-            .get::<_, PendingUpgrade>(&BeaconKey::Pending)
-        {
-            if !pending.executed && env.ledger().sequence() < pending.activation_ledger {
-                return Err(BeaconError::ErrTimelockActive);
-            }
+            .get(&BeaconKey::Pending)
+            .ok_or(BeaconError::ErrNoPendingUpgrade)?;
+        if env.ledger().sequence() < pending.activation_ledger {
+            return Err(BeaconError::ErrTimelockActive);
         }
+        if wasm_hash != pending.new_wasm_hash && wasm_hash != cfg.shared_wasm_hash {
+            return Err(BeaconError::ErrFleetVetoed);
+        }
+
         env.executable_refs().set(&tag, &wasm_hash);
+        extend_beacon_instance_ttl(&env);
         emit_fleet_tick(
             &env,
             symbol_short!("extref"),
@@ -267,18 +360,39 @@ impl FleetBeacon {
         env.storage().instance().get(&BeaconKey::Pending)
     }
 
+    /// Pure read-only lookup of a registered vault's state (zero storage/TTL writes).
     pub fn get_vault_state(env: Env, vault: Address) -> Result<VaultState, BeaconError> {
+        let key = BeaconKey::Vault(vault);
         env.storage()
             .persistent()
-            .get(&BeaconKey::Vault(vault))
+            .get(&key)
             .ok_or(BeaconError::ErrVaultNotRegistered)
     }
 
+    /// Explicitly renews beacon instance and per-vault persistent storage TTLs.
+    pub fn bump_beacon_ttl(env: Env, vaults: Vec<Address>) -> Result<(), BeaconError> {
+        let _ = Self::load_config(&env)?;
+        for vault in vaults.iter() {
+            let key = BeaconKey::Vault(vault);
+            if env.storage().persistent().has(&key) {
+                env.storage().persistent().extend_ttl(
+                    &key,
+                    PERSISTENT_TTL_THRESHOLD,
+                    PERSISTENT_TTL_EXTEND_TO,
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn load_config(env: &Env) -> Result<BeaconConfig, BeaconError> {
-        env.storage()
+        let cfg = env
+            .storage()
             .instance()
             .get(&BeaconKey::Config)
-            .ok_or(BeaconError::NotInitialized)
+            .ok_or(BeaconError::NotInitialized)?;
+        extend_beacon_instance_ttl(env);
+        Ok(cfg)
     }
 }
 

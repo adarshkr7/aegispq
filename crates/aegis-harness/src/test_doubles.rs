@@ -1,7 +1,7 @@
 use aegis_vault::oracle_guard::{ChainlinkRound, ProxyReadError, ReflectorAsset, ReflectorPriceData};
 use soroban_sdk::{
     contract, contractimpl, contracttype, token::Client as TokenClient, xdr::ToXdr, Address,
-    Bytes, BytesN, Env, I256,
+    Bytes, BytesN, Env, String, I256,
 };
 
 // ---------------------------------------------------------------------------
@@ -72,9 +72,12 @@ impl MockOneWayChannel {
     pub fn close(env: Env, amount: i128, _sig: BytesN<64>) {
         let to: Address = env.storage().instance().get(&ChKey::To).unwrap();
         to.require_auth();
+        let deposited: i128 = env.storage().instance().get(&ChKey::Deposited).unwrap_or(0);
+        let withdrawn: i128 = env.storage().instance().get(&ChKey::Withdrawn).unwrap_or(0);
+        assert!(amount >= withdrawn && amount <= deposited, "InvalidAmount");
+
         let token: Address = env.storage().instance().get(&ChKey::Token).unwrap();
         let tc = TokenClient::new(&env, &token);
-        let withdrawn: i128 = env.storage().instance().get(&ChKey::Withdrawn).unwrap_or(0);
         let payout = amount - withdrawn;
         if payout > 0 {
             env.storage().instance().set(&ChKey::Withdrawn, &amount);
@@ -130,8 +133,28 @@ impl MockOneWayChannel {
         TokenClient::new(&env, &token).balance(&env.current_contract_address())
     }
 
+    pub fn deposited(env: Env) -> i128 {
+        Self::balance(env.clone()) + Self::withdrawn(env)
+    }
+
     pub fn withdrawn(env: Env) -> i128 {
         env.storage().instance().get(&ChKey::Withdrawn).unwrap_or(0)
+    }
+
+    pub fn from(env: Env) -> Address {
+        env.storage().instance().get(&ChKey::From).unwrap()
+    }
+
+    pub fn to(env: Env) -> Address {
+        env.storage().instance().get(&ChKey::To).unwrap()
+    }
+
+    pub fn token(env: Env) -> Address {
+        env.storage().instance().get(&ChKey::Token).unwrap()
+    }
+
+    pub fn refund_waiting_period(env: Env) -> u32 {
+        env.storage().instance().get(&ChKey::WaitPeriod).unwrap_or(0)
     }
 }
 
@@ -192,8 +215,9 @@ impl MockChannelFactory {
 pub enum CctpKey {
     BurnCount,
     ForwardTarget,
-    ForwardAmount,
     ForwardToken,
+    ExpectedAttestation,
+    SeenMessage(BytesN<32>),
 }
 
 #[contract]
@@ -238,29 +262,55 @@ pub struct MockCctpForwarder;
 
 #[contractimpl]
 impl MockCctpForwarder {
-    pub fn configure_inbound(env: Env, token: Address, recipient: Address, amount: i128) {
+    pub fn configure_inbound(
+        env: Env,
+        token: Address,
+        recipient: Address,
+        expected_attestation: Bytes,
+    ) {
         env.storage().instance().set(&CctpKey::ForwardToken, &token);
         env.storage()
             .instance()
             .set(&CctpKey::ForwardTarget, &recipient);
         env.storage()
             .instance()
-            .set(&CctpKey::ForwardAmount, &amount);
+            .set(&CctpKey::ExpectedAttestation, &expected_attestation);
     }
 
-    pub fn mint_and_forward(env: Env, _message: Bytes, _attestation: Bytes) {
+    pub fn mint_and_forward(env: Env, message: Bytes, attestation: Bytes) {
+        let expected_att: Bytes = env
+            .storage()
+            .instance()
+            .get(&CctpKey::ExpectedAttestation)
+            .expect("forwarder unconfigured");
+        assert!(attestation == expected_att, "InvalidAttestation");
+        assert!(message.len() >= 148 + 228, "InvalidMessageFormat");
+
+        let msg_hash: BytesN<32> = env.crypto().sha256(&message).into();
+        let seen_key = CctpKey::SeenMessage(msg_hash);
+        assert!(!env.storage().persistent().has(&seen_key), "MessageAlreadyReceived");
+        env.storage().persistent().set(&seen_key, &true);
+
+        let mut amt_low = [0u8; 16];
+        for (i, b) in amt_low.iter_mut().enumerate() {
+            *b = message.get(148 + 68 + 16 + (i as u32)).unwrap();
+        }
+        let amount = i128::try_from(u128::from_be_bytes(amt_low)).unwrap();
+        let mut fee_low = [0u8; 16];
+        for (i, b) in fee_low.iter_mut().enumerate() {
+            *b = message.get(148 + 164 + 16 + (i as u32)).unwrap();
+        }
+        let fee_exec = i128::try_from(u128::from_be_bytes(fee_low)).unwrap();
+        let net = amount - fee_exec;
+        assert!(net > 0, "InvalidAmount");
+
         let token: Address = env.storage().instance().get(&CctpKey::ForwardToken).unwrap();
         let target: Address = env
             .storage()
             .instance()
             .get(&CctpKey::ForwardTarget)
             .unwrap();
-        let amount: i128 = env
-            .storage()
-            .instance()
-            .get(&CctpKey::ForwardAmount)
-            .unwrap();
-        TokenClient::new(&env, &token).transfer(&env.current_contract_address(), &target, &amount);
+        TokenClient::new(&env, &token).transfer(&env.current_contract_address(), &target, &net);
     }
 }
 
@@ -274,6 +324,7 @@ pub enum OrKey {
     Decimals,
     Price,
     Timestamp,
+    Description,
 }
 
 #[contract]
@@ -306,14 +357,43 @@ impl MockChainlinkProxy {
     pub fn set_round(env: Env, answer_e8: i128, timestamp: u64) {
         env.storage().instance().set(&OrKey::Price, &answer_e8);
         env.storage().instance().set(&OrKey::Timestamp, &timestamp);
+        if !env.storage().instance().has(&OrKey::Decimals) {
+            env.storage().instance().set(&OrKey::Decimals, &18u32);
+        }
+        if !env.storage().instance().has(&OrKey::Description) {
+            env.storage()
+                .instance()
+                .set(&OrKey::Description, &String::from_str(&env, "USDC/USD"));
+        }
+    }
+
+    pub fn set_metadata(env: Env, native_decimals: u32, description: String) {
+        env.storage()
+            .instance()
+            .set(&OrKey::Decimals, &native_decimals);
+        env.storage()
+            .instance()
+            .set(&OrKey::Description, &description);
+    }
+
+    pub fn decimals(env: Env, _data_id: BytesN<32>) -> Result<u32, ProxyReadError> {
+        Ok(env.storage().instance().get(&OrKey::Decimals).unwrap_or(18))
+    }
+
+    pub fn description(env: Env, _data_id: BytesN<32>) -> Result<String, ProxyReadError> {
+        Ok(env
+            .storage()
+            .instance()
+            .get(&OrKey::Description)
+            .unwrap_or_else(|| String::from_str(&env, "USDC/USD")))
     }
 
     pub fn latest_round(
         env: Env,
         _data_id: BytesN<32>,
-        _decimals: u32,
+        decimals: u32,
     ) -> Result<ChainlinkRound, ProxyReadError> {
-        let ans: i128 = env
+        let ans_e8: i128 = env
             .storage()
             .instance()
             .get(&OrKey::Price)
@@ -323,8 +403,20 @@ impl MockChainlinkProxy {
             .instance()
             .get(&OrKey::Timestamp)
             .ok_or(ProxyReadError::NoDataPresent)?;
+        if decimals > 18 {
+            return Err(ProxyReadError::InvalidDecimals);
+        }
+        let scaled = if decimals > 8 {
+            ans_e8
+                .checked_mul(10i128.pow(decimals - 8))
+                .ok_or(ProxyReadError::RoundsToZero)?
+        } else if decimals < 8 {
+            ans_e8 / 10i128.pow(8 - decimals)
+        } else {
+            ans_e8
+        };
         Ok(ChainlinkRound {
-            answer: I256::from_i128(&env, ans),
+            answer: I256::from_i128(&env, scaled),
             round_id: 1,
             timestamp: ts,
         })

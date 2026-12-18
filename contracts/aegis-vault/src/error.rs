@@ -54,4 +54,18 @@ pub enum AegisError {
     ErrChannelNotFound = 25,
     /// A previous MPP payment channel is still active or channel state forbids this transition.
     ErrChannelActive = 26,
+    /// Signature valid_until_ledger has elapsed or exceeds the maximum permitted TTL window.
+    ErrSignatureExpired = 27,
+    /// Target CAP-84 bucket lacks sufficient allocated token balance for this outflow.
+    ErrInsufficientBucketBalance = 28,
+    /// Signature payload_hash does not match the contract-derived canonical action hash.
+    ErrInvalidActionPayload = 29,
+    /// Oracle policy configuration is invalid or uses a disallowed mock feed on a live vault.
+    ErrInvalidOracleConfig = 30,
+    /// Channel deployment, balance delta, or settlement invariants failed verification.
+    ErrInvalidChannelState = 31,
+    /// Inbound CCTP message, attestation, domain, recipient, or amount failed verification.
+    ErrInvalidCctpMessage = 32,
+    /// Commitment key or session key identifier has already been used or revoked.
+    ErrKeyAlreadyUsed = 33,
 }

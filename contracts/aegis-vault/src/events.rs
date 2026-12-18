@@ -94,6 +94,13 @@ pub struct LzSyncEvent {
     pub policy_hash: BytesN<32>,
 }
 
+#[contractevent(topics = ["v1", "bucket_dep"])]
+pub struct BucketDepEvent {
+    pub mux_id: u64,
+    pub token: soroban_sdk::Address,
+    pub amount: i128,
+}
+
 #[contractevent(topics = ["v1", "oracle_chk"])]
 pub struct OracleChkEvent {
     pub passed: bool,
@@ -240,6 +247,15 @@ pub fn emit_lz_sync(env: &Env, dst_eid: u32, policy_hash: BytesN<32>) {
     LzSyncEvent {
         dst_eid,
         policy_hash,
+    }
+    .publish(env);
+}
+
+pub fn emit_bucket_dep(env: &Env, mux_id: u64, token: soroban_sdk::Address, amount: i128) {
+    BucketDepEvent {
+        mux_id,
+        token,
+        amount,
     }
     .publish(env);
 }

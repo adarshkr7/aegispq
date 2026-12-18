@@ -1,4 +1,51 @@
-use soroban_sdk::{contracttype, Address, Bytes, BytesN};
+use soroban_sdk::{contracttype, Address, Bytes, BytesN, Env, Vec};
+
+pub const INSTANCE_TTL_THRESHOLD: u32 = 100_000;
+pub const INSTANCE_TTL_EXTEND_TO: u32 = 500_000;
+pub const PERSISTENT_TTL_THRESHOLD: u32 = 100_000;
+pub const PERSISTENT_TTL_EXTEND_TO: u32 = 500_000;
+pub const MAX_SIG_TTL_LEDGERS: u32 = 50_000;
+pub const NONCE_TTL_MIN_MARGIN: u32 = 100_000;
+pub const MAX_SESSION_TTL_LEDGERS: u32 = 400_000;
+pub const MAX_SLIDING_WINDOW_BUCKETS: u32 = 32;
+
+pub fn extend_instance_ttl(env: &Env) {
+    env.storage()
+        .instance()
+        .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
+}
+
+pub fn set_persistent_extended<K, V>(env: &Env, key: &K, val: &V)
+where
+    K: soroban_sdk::IntoVal<Env, soroban_sdk::Val>,
+    V: soroban_sdk::IntoVal<Env, soroban_sdk::Val>,
+{
+    let storage = env.storage().persistent();
+    storage.set(key, val);
+    storage.extend_ttl(key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND_TO);
+}
+
+pub fn extend_persistent_ttl<K>(env: &Env, key: &K)
+where
+    K: soroban_sdk::IntoVal<Env, soroban_sdk::Val>,
+{
+    let storage = env.storage().persistent();
+    if storage.has(key) {
+        storage.extend_ttl(key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND_TO);
+    }
+}
+
+pub fn set_persistent_with_min_ttl<K, V>(env: &Env, key: &K, val: &V, min_lifetime: u32)
+where
+    K: soroban_sdk::IntoVal<Env, soroban_sdk::Val>,
+    V: soroban_sdk::IntoVal<Env, soroban_sdk::Val>,
+{
+    let extend_to = min_lifetime.clamp(PERSISTENT_TTL_EXTEND_TO, 2_000_000);
+    let threshold = (extend_to / 2).max(1);
+    let storage = env.storage().persistent();
+    storage.set(key, val);
+    storage.extend_ttl(key, threshold, extend_to);
+}
 
 #[contracttype]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -32,6 +79,8 @@ pub struct PolicyConfig {
     pub pinned_wasm_hash: Option<BytesN<32>>,
     pub sunset_ts: u64,
     pub timelock_ledgers: u32,
+    pub is_demo_fault_only: bool,
+    pub oracle_configured: bool,
 }
 
 #[contracttype]
@@ -51,6 +100,7 @@ pub struct BucketCap {
     pub spent_in_epoch: i128,
     pub last_reset_epoch: u64,
     pub quarantined: bool,
+    pub require_muxed_recipient: bool,
 }
 
 #[contracttype]
@@ -59,6 +109,7 @@ pub struct HybridSignature {
     pub mux_id: u64,
     pub policy_epoch: u64,
     pub nonce: u64,
+    pub valid_until_ledger: u32,
     pub payload_hash: BytesN<32>,
     pub ed25519_sig: Option<BytesN<64>>,
     pub pq_alg: AlgId,
@@ -88,13 +139,27 @@ pub enum OracleFeedKind {
 pub struct ChannelFundingPolicy {
     pub token: Address,
     pub channel_factory: Address,
+    pub allowed_recipients: Vec<Address>,
     pub budget_ceiling: i128,
     pub funded_total: i128,
     pub reclaimed_total: i128,
     pub active_channel: Option<Address>,
+    pub active_channel_funded: i128,
+    pub active_channel_exposure: i128,
     pub session_commitment_key: Option<BytesN<32>>,
     pub recipient: Option<Address>,
     pub refund_waiting_period: u32,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChannelRecord {
+    pub token: Address,
+    pub recipient: Address,
+    pub commitment_key: BytesN<32>,
+    pub funded: i128,
+    pub reclaimed: i128,
+    pub closed: bool,
 }
 
 #[contracttype]
@@ -109,11 +174,12 @@ pub struct AgentSessionKey {
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CrossChainPolicy {
-    pub allowed_domains: soroban_sdk::Vec<u32>,
-    pub allowed_recipients: soroban_sdk::Vec<BytesN<32>>,
+    pub cctp_token: Address,
+    pub allowed_domains: Vec<u32>,
+    pub allowed_recipients: Vec<BytesN<32>>,
     pub max_per_tx: i128,
-    pub rolling_window_cap: i128,
-    pub rolling_window_ledgers: u32,
+    pub window_cap: i128,
+    pub window_ledgers: u32,
     pub pq_escalation_threshold: i128,
     pub cctp_messenger: Address,
     pub cctp_forwarder: Option<Address>,
@@ -122,9 +188,18 @@ pub struct CrossChainPolicy {
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RollingWindowState {
-    pub window_start_ledger: u32,
-    pub spent_in_window: i128,
+pub struct WindowBucketEntry {
+    pub bucket_idx: u32,
+    pub amount: i128,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SlidingWindowState {
+    pub window_ledgers: u32,
+    pub bucket_width: u32,
+    pub buckets: Vec<WindowBucketEntry>,
+    pub total_in_window: i128,
 }
 
 #[contracttype]
@@ -154,18 +229,26 @@ pub enum DataKey {
     Signers,
     /// Keyed strictly by u64 mux_id (never raw MuxedAddress, per CAP-84 rules).
     Bucket(u64),
+    /// Per-bucket, per-token internal balance ledger protecting assets across buckets.
+    BucketBalance(u64, Address),
+    /// Aggregate liabilities allocated across all buckets for a token (never > vault balance).
+    TotalAllocatedBalance(Address),
     UsedNonce(BytesN<32>),
     VetoedVersion(u64),
     /// Bucket #103 MPP one-way-channel funding & budget cap state.
     ChannelPolicy,
+    /// Per-channel funding & reclaim record.
+    ApprovedChannel(Address),
+    /// Prevents reusing a disposable commitment_key across channels.
+    UsedCommitmentKey(BytesN<32>),
     /// App-layer delegated session keys keyed by 32-byte Ed25519 pubkey.
     SessionKey(BytesN<32>),
     /// Cross-chain routing policy keyed by u64 mux_id (e.g., 102).
     CrossChainPolicy(u64),
-    /// Cross-chain rolling spend window keyed by u64 mux_id.
-    RollingWindow(u64),
+    /// True bounded sliding spend window keyed by u64 mux_id.
+    SlidingWindow(u64),
     /// Dual-oracle staleness & spread circuit-breaker policy.
     OraclePolicy,
-    /// Registry of vault-approved MPP channel addresses to verify __check_auth scopes.
-    ApprovedChannel(Address),
+    /// Replay protection for inbound CCTP V2 message hashes.
+    UsedInboundCctp(BytesN<32>),
 }
