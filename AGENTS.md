@@ -85,4 +85,3 @@ The README lists the ones that matter to users. Also:
 - Upgrades bound through `bind_shared_executable` (CAP-85) let the beacon choose the code, so a sealed vault rejects them.
 - Archived storage fails closed until restored; `bump_vault_ttl` and `bump_channel_ttl` renew it.
 - A regulated token's issuer can still freeze or claw back balances held in a vault.
-- Early git history contains a research page (`673a71b`) that was later removed (`d81ccf5`).
