@@ -1,4 +1,5 @@
-.PHONY: all build test bench deploy-testnet judge-demo judge-fast judge-offline clean
+# To try AegisPQ without keys, use `npm run demo`.
+.PHONY: all build test lint bench deploy-testnet judge-demo judge-fast judge-offline clean
 
 all: build test
 
@@ -7,6 +8,10 @@ build:
 
 test:
 	cargo test --workspace -- --nocapture
+
+lint:
+	cargo fmt --all --check
+	cargo clippy --workspace --all-targets -- -D warnings
 
 bench:
 	cargo test -p aegis-vault bench_mldsa_footprint -- --nocapture
