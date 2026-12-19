@@ -4,6 +4,8 @@
 
 Every Stellar account is protected by Ed25519, which a large quantum computer could forge. AegisPQ is a smart-contract vault where a payment, a new signing key or a code upgrade needs **two** signatures: Ed25519 and ML-DSA-65, the post-quantum standard that Protocol 30 can verify natively (CAP-87). Breaking one is not enough.
 
+**[Try it in your browser](https://adarshkr7.github.io/aegispq/)**: open your own testnet vault and try to rob it. No wallet needed.
+
 ![The AegisPQ console refusing a payment that is missing its post-quantum signature](./docs/console.png)
 
 ## How to run
