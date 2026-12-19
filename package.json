@@ -1,0 +1,13 @@
+{
+  "name": "aegispq",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "demo": "npm --prefix apps/console ci --no-audit --no-fund --loglevel=error && npm --prefix apps/console run --silent demo",
+    "console": "npm --prefix apps/console ci --no-audit --no-fund --loglevel=error && npm --prefix apps/console run dev"
+  }
+}

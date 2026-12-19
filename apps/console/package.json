@@ -1,0 +1,29 @@
+{
+  "name": "aegispq-console",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "AegisPQ TypeScript SDK, one-command testnet demo and browser console",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "demo": "tsx src/cli/demo.ts",
+    "quorum": "tsx src/cli/quorum.ts",
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "check": "tsc --noEmit",
+    "test": "tsx --test src/sdk/*.test.ts"
+  },
+  "dependencies": {
+    "@fontsource-variable/archivo": "^5.3.1",
+    "@noble/post-quantum": "^0.8.0",
+    "@stellar/stellar-sdk": "^17.5.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "tsx": "^4.23.16",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.4"
+  }
+}

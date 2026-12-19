@@ -17,6 +17,9 @@ keys/
 node_modules/
 apps/**/dist/
 
+# Output of `npm run demo`
+artifacts/demo-run.json
+
 # OS / Editor
 .DS_Store
 Thumbs.db
