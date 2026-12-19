@@ -1,16 +1,16 @@
 {
-  "channel": "CDVWVJAEOH7FOVVA4K4FQK6YLSB3CYXQNMVXR4ZN5TKZOC3OI4KDODTS",
-  "serverUrl": "http://127.0.0.1:3455",
+  "channel": "CDODW7XCA43XRIJYCZTORVXNTC5526L3KF4BX6HTIU3FXKUWF7QBSQAQ",
+  "serverUrl": "http://127.0.0.1:3418",
   "chunksRequested": 5,
   "chunksPaid": 5,
   "totalTokensReceived": 50,
   "cumulativeStroopsSpent": "5000",
-  "depositedStroops": "1000000",
+  "depositedStroops": "100000",
   "withdrawnStroops": "5000",
   "channelRemainingBalanceStroops": "0",
-  "refundedToVaultStroops": "995000",
-  "closeTxHash": "5fc92da225c1c0437eab565f939b787e992095a263bcf5439ff95659c7b16cc8",
+  "refundedToVaultStroops": "95000",
+  "closeTxHash": "22faee098486765e0401d4333289eaa9ae9a64a4f345d41ae39bcfff4990046b",
   "streamSource": "deterministic-local-fallback",
   "stoppedReason": "completed",
-  "elapsedMs": 25104
+  "elapsedMs": 37467
 }

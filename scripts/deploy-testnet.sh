@@ -21,6 +21,8 @@ if grep -qi microsoft /proc/version 2>/dev/null && [[ "$ROOT_DIR" == /mnt/* ]]; 
 fi
 
 mkdir -p "$DEPLOY_DIR"
+# shellcheck source=scripts/lib.sh
+source "$ROOT_DIR/scripts/lib.sh"
 
 echo "=== AegisPQ Protocol 30 Full Testnet Deployment (Hardened v2: Action-Bound + Bucket Ledger) ==="
 
@@ -31,6 +33,8 @@ require_cmd() {
   fi
 }
 
+SESSION_TTL_LEDGERS=390000 # about 22 days; the vault allows at most 400000
+
 require_cmd stellar
 require_cmd cargo
 require_cmd node
@@ -38,9 +42,9 @@ require_cmd curl
 require_cmd git
 
 echo "[1/9] Checking Protocol 30 RPC baseline..."
-VER_JSON=$(curl -sS --max-time 15 -X POST "$RPC_URL" -H 'content-type: application/json' \
+VER_JSON=$(curl -sS --max-time 15 --retry 4 --retry-all-errors -X POST "$RPC_URL" -H 'content-type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"getVersionInfo"}')
-LEDGER_JSON=$(curl -sS --max-time 15 -X POST "$RPC_URL" -H 'content-type: application/json' \
+LEDGER_JSON=$(curl -sS --max-time 15 --retry 4 --retry-all-errors -X POST "$RPC_URL" -H 'content-type: application/json' \
   -d '{"jsonrpc":"2.0","id":2,"method":"getLatestLedger"}')
 
 PROTO_VER=$(printf '%s' "$VER_JSON" | node -e 'const j=JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(j.result?.protocolVersion ?? 0)')
@@ -65,8 +69,6 @@ echo "      Recipient: $RECIPIENT_ADDR"
 echo "[3/9] Building AegisPQ contracts & channel_factory..."
 cd "$ROOT_DIR"
 stellar contract build >/dev/null
-cargo build --bin aegis-cli >/dev/null
-AEGIS_CLI="${CARGO_TARGET_DIR:-$ROOT_DIR/target}/debug/aegis-cli"
 
 if [[ ! -d "$ONE_WAY_CHANNEL_DIR/.git" ]]; then
   git init -q "$ONE_WAY_CHANNEL_DIR"
@@ -195,12 +197,12 @@ echo "      Testnet USDC:    $USDC_TOKEN_ID"
 
 echo "[5/9] Initializing FleetBeacon, MockFaultOracle, and Vaults #1 (Live) / #2 (Isolated Fault Demo)..."
 ZERO_HASH="0000000000000000000000000000000000000000000000000000000000000000"
-SIG_JSON=$("$AEGIS_CLI" print-testnet-sign-payload --seed 7 --digest-hex "$ZERO_HASH")
-ED_PK=$(node -e 'console.log(JSON.parse(process.argv[1]).ed25519_pk)' "$SIG_JSON")
-MLDSA_PK=$(node -e 'console.log(JSON.parse(process.argv[1]).mldsa65_pk)' "$SIG_JSON")
-
-SESS77_JSON=$("$AEGIS_CLI" print-testnet-sign-payload --seed 77 --digest-hex "$ZERO_HASH")
-SESS77_PK=$(node -e 'console.log(JSON.parse(process.argv[1]).ed25519_pk)' "$SESS77_JSON")
+# The quorum is private to whoever runs this script; its seeds never enter the repository.
+[[ -f "$AEGIS_QUORUM_FILE" ]] || quorum init >/dev/null
+PUBLIC_KEYS=$(quorum public)
+ED_PK=$(json_field "$PUBLIC_KEYS" ed25519_pk)
+MLDSA_PK=$(json_field "$PUBLIC_KEYS" mldsa65_pk)
+SESSION_PK=$(json_field "$PUBLIC_KEYS" session_pk)
 
 NOW_TS=$(date +%s)
 invoke_and_record stellar contract invoke --id "$MOCK_FAULT_ORACLE_ID" --source-account aegis-deployer --network testnet --send=yes -- init --admin "$ADMIN_ADDR" --price_e8 91000000 --timestamp "$NOW_TS"
@@ -209,7 +211,6 @@ invoke_and_record stellar contract invoke --id "$FLEET_BEACON_ID" --source-accou
 # Vault #1 = live vault (is_demo_fault_only = false); Vault #2 = isolated mock-fault demo vault (true)
 invoke_and_record stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- init_policy --admin "$ADMIN_ADDR" --ed25519_pk "$ED_PK" --mldsa_alg 3 --mldsa_pk "$MLDSA_PK" --fleet_beacon "$FLEET_BEACON_ID" --sunset_ts 1900000000 --timelock_ledgers 20 --is_demo_fault_only false
 invoke_and_record stellar contract invoke --id "$FLEET_BEACON_ID" --source-account aegis-deployer --network testnet --send=yes -- register_vault --vault "$VAULT_1_ID"
-invoke_and_record stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- advance_mode --target_mode 1
 
 invoke_and_record stellar contract invoke --id "$VAULT_2_ID" --source-account aegis-deployer --network testnet --send=yes -- init_policy --admin "$ADMIN_ADDR" --ed25519_pk "$ED_PK" --mldsa_alg 3 --mldsa_pk "$MLDSA_PK" --fleet_beacon "$FLEET_BEACON_ID" --sunset_ts 1900000000 --timelock_ledgers 20 --is_demo_fault_only true
 invoke_and_record stellar contract invoke --id "$FLEET_BEACON_ID" --source-account aegis-deployer --network testnet --send=yes -- register_vault --vault "$VAULT_2_ID"
@@ -225,22 +226,19 @@ invoke_and_record stellar contract invoke --id "$VAULT_1_ID" --source-account ae
 invoke_and_record stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- allocate_unallocated_to_bucket --mux_id 103 --token "$TOKEN_ID" --amount 25000000
 
 USDC_BAL=$(stellar contract invoke --id "$USDC_TOKEN_ID" --source-account aegis-deployer --network testnet --send=no -- balance --id "$ADMIN_ADDR" | tr -d '"\r\n ')
-if [[ "${USDC_BAL:-0}" -ge 3500000 ]]; then
-  invoke_and_record stellar contract invoke --id "$USDC_TOKEN_ID" --source-account aegis-deployer --network testnet --send=yes -- transfer --from "$ADMIN_ADDR" --to "$VAULT_1_ID" --amount 3500000
-  invoke_and_record stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- allocate_unallocated_to_bucket --mux_id 101 --token "$USDC_TOKEN_ID" --amount 500000
-  invoke_and_record stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- allocate_unallocated_to_bucket --mux_id 102 --token "$USDC_TOKEN_ID" --amount 1000000
-  invoke_and_record stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- allocate_unallocated_to_bucket --mux_id 103 --token "$USDC_TOKEN_ID" --amount 2000000
-  USDC_ALLOC=$(stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=no -- get_total_allocated --token "$USDC_TOKEN_ID" | tr -d '"\r\n ')
-  if [[ "$USDC_ALLOC" != "3500000" ]]; then
-    echo "ERROR: Expected Vault #1 total allocated USDC = 3500000, got $USDC_ALLOC" >&2
-    exit 1
-  fi
-else
-  echo "      [WARN] Deployer Testnet USDC balance ($USDC_BAL) < 3500000; fund aegis-deployer with Circle Testnet USDC faucet before live CCTP/MPP."
+# Stellar USDC has 7 decimals: 450,000 units = 0.045 USDC.
+USDC_BRIDGE=150000
+USDC_AGENT=300000
+USDC_TOTAL=$((USDC_BRIDGE + USDC_AGENT))
+if [[ "${USDC_BAL:-0}" -lt "$USDC_TOTAL" ]]; then
+  echo "ERROR: aegis-deployer holds $USDC_BAL USDC units; $USDC_TOTAL (0.045 USDC) are needed. Fund it at https://faucet.circle.com." >&2
+  exit 1
 fi
+invoke_and_record stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- deposit_to_bucket --mux_id 102 --token "$USDC_TOKEN_ID" --from "$ADMIN_ADDR" --amount "$USDC_BRIDGE"
+invoke_and_record stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- deposit_to_bucket --mux_id 103 --token "$USDC_TOKEN_ID" --from "$ADMIN_ADDR" --amount "$USDC_AGENT"
 
 invoke_and_record stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- configure_channel_policy --token "$USDC_TOKEN_ID" --channel_factory "$CHANNEL_FACTORY_ID" --allowed_recipients "[\"$RECIPIENT_ADDR\"]" --budget_ceiling 50000000 --refund_waiting_period 12
-invoke_and_record stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- enroll_session_key --mux_id 102 --pubkey "$SESS77_PK" --valid_until_ledger $((DEPLOY_LEDGER + 100000))
+invoke_and_record stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- enroll_session_key --mux_id 102 --pubkey "$SESSION_PK" --valid_until_ledger $((DEPLOY_LEDGER + SESSION_TTL_LEDGERS))
 
 CC_POLICY="{\"allowed_domains\":[0,6],\"allowed_recipients\":[\"0000000000000000000000001111111111111111111111111111111111111111\"],\"cctp_forwarder\":\"$CCTP_FORWARDER_ID\",\"cctp_messenger\":\"$CCTP_MESSENGER_ID\",\"cctp_token\":\"$USDC_TOKEN_ID\",\"lz_endpoint\":null,\"max_per_tx\":\"2000000\",\"pq_escalation_threshold\":\"500000\",\"window_cap\":\"5000000\",\"window_ledgers\":720}"
 invoke_and_record stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- configure_cross_chain --mux_id 102 --policy "$CC_POLICY"
@@ -250,6 +248,11 @@ invoke_and_record stellar contract invoke --id "$VAULT_1_ID" --source-account ae
 
 ORACLE_FAULT="{\"enabled\":true,\"max_bps_spread\":150,\"max_staleness_secs\":172800,\"primary\":{\"asset_symbol\":\"USDC\",\"contract\":\"$REFLECTOR_ORACLE_ID\",\"decimals\":14,\"feed_id\":\"$ZERO_HASH\",\"kind\":1},\"secondary\":{\"asset_symbol\":\"USDC\",\"contract\":\"$MOCK_FAULT_ORACLE_ID\",\"decimals\":8,\"feed_id\":\"$ZERO_HASH\",\"kind\":3}}"
 invoke_and_record stellar contract invoke --id "$VAULT_2_ID" --source-account aegis-deployer --network testnet --send=yes -- configure_oracle_guard --policy "$ORACLE_FAULT"
+
+echo "      Sealing Vault #1: governance passes from the deployer account to the hybrid quorum..."
+SEAL_TX=$(json_field "$(quorum seal "$VAULT_1_ID")" tx)
+TX_HASHES+=("$SEAL_TX")
+echo "      Sealed (tx: $SEAL_TX)"
 
 echo "[7/9] Computing CAP-84 muxed addresses (W101 / W102 / W103)..."
 MUXED_OUTPUT=$(node -e '
@@ -315,6 +318,7 @@ cat > "$OUT_JSON" <<EOF
   "chainlink_oracle_id": "$CHAINLINK_ORACLE_ID",
   "mock_fault_oracle_id": "$MOCK_FAULT_ORACLE_ID",
   "lz_endpoint_status": "INTERFACE_STUB_ONLY (ERR_RAIL_STUB_ONLY=22; Stellar Testnet EID 40600 endpoint unverified)",
+  "governance_seal_tx_hash": "$SEAL_TX",
   "muxed_bucket_101": "$MUXED_101",
   "muxed_bucket_102": "$MUXED_102",
   "muxed_bucket_103": "$MUXED_103",

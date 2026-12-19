@@ -14,6 +14,20 @@ export interface Protocol30ChannelSummary {
   currentLedger: number;
 }
 
+/** Repeats a read that failed because the connection dropped. Only use it for calls with no effect. */
+async function retryRead<T>(read: () => Promise<T>, attempts = 4): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await read();
+    } catch (err) {
+      const { isAxiosError, response } = err as { isAxiosError?: boolean; response?: unknown };
+      const dropped = (isAxiosError === true && response === undefined) || err instanceof TypeError;
+      if (!dropped || attempt === attempts) throw err;
+      await new Promise((resolve) => setTimeout(resolve, 500 * 2 ** attempt));
+    }
+  }
+}
+
 async function simViewCall<T>(
   server: rpc.Server,
   channelId: string,
@@ -28,7 +42,7 @@ async function simViewCall<T>(
     .addOperation(contract.call(method))
     .setTimeout(30)
     .build();
-  const sim = await server.simulateTransaction(tx);
+  const sim = await retryRead(() => server.simulateTransaction(tx));
   if (rpc.Api.isSimulationError(sim) || !sim.result?.retval) {
     throw new Error(`Simulation failed calling ${method} on ${channelId}`);
   }
@@ -53,11 +67,13 @@ export async function readChannelSummary(
       simViewCall<string>(server, channelId, 'to'),
       simViewCall<string>(server, channelId, 'from'),
       simViewCall<number>(server, channelId, 'refund_waiting_period'),
-      fetch(rpcUrl, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getLatestLedger' }),
-      }).then((r) => r.json() as Promise<{ result?: { sequence?: number } }>),
+      retryRead(() =>
+        fetch(rpcUrl, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getLatestLedger' }),
+        }).then((r) => r.json() as Promise<{ result?: { sequence?: number } }>),
+      ),
     ]);
 
   return {

@@ -53,6 +53,7 @@ else
 fi
 
 mkdir -p "$ARTIFACTS_DIR"
+CHANNEL_DEPOSIT=100000 # 0.01 USDC; Stellar USDC has 7 decimals
 
 START_EPOCH=$(date +%s)
 SERVER_PID=""
@@ -123,8 +124,15 @@ if [[ "$MODE" == "offline" ]]; then
 fi
 
 # -----------------------------------------------------------------------------
-# Always-Live Testnet Mode (< 120s target; --fast skips redundant offline suite)
+# Live testnet mode; --fast skips the offline suites
 # -----------------------------------------------------------------------------
+# shellcheck source=scripts/lib.sh
+source "$ROOT_DIR/scripts/lib.sh"
+if [[ ! -f "$AEGIS_QUORUM_FILE" ]]; then
+  echo "ERROR: $AEGIS_QUORUM_FILE not found. This gate operates the maintainers' vault; to try AegisPQ without keys run: npm run demo" >&2
+  exit 1
+fi
+
 echo "=== AegisPQ Protocol 30 Judge Gate (--testnet Always-Live | fast=${FAST_MODE}) ==="
 
 for cmd in stellar cargo node curl; do
@@ -190,8 +198,8 @@ extract_tx() {
 
 echo "[1/6] Preflight: Protocol 30 check + CLI & MPP build..."
 cd "$ROOT_DIR"
-VER_JSON=$(curl -sS --max-time 15 -X POST "$RPC_URL" -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"getVersionInfo"}')
-LEDGER_JSON=$(curl -sS --max-time 15 -X POST "$RPC_URL" -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":2,"method":"getLatestLedger"}')
+VER_JSON=$(curl -sS --max-time 15 --retry 4 --retry-all-errors -X POST "$RPC_URL" -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"getVersionInfo"}')
+LEDGER_JSON=$(curl -sS --max-time 15 --retry 4 --retry-all-errors -X POST "$RPC_URL" -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":2,"method":"getLatestLedger"}')
 PROTO_VER=$(printf '%s' "$VER_JSON" | node -e 'console.log(JSON.parse(require("fs").readFileSync(0,"utf8")).result?.protocolVersion ?? 0)')
 LATEST_LEDGER=$(printf '%s' "$LEDGER_JSON" | node -e 'console.log(JSON.parse(require("fs").readFileSync(0,"utf8")).result?.sequence ?? 0)')
 if [[ "$PROTO_VER" != "30" ]]; then
@@ -221,33 +229,30 @@ const active = p.active_channel || "";
 const funded = BigInt(p.funded_total || "0");
 const ceil = BigInt(p.budget_ceiling || "0");
 console.log(`ACTIVE_CH=${JSON.stringify(active)}`);
-console.log(`NEED_CEIL_BUMP=${(funded + 1000000n > ceil) ? "1" : "0"}`);
+console.log(`NEED_CEIL_BUMP=${(funded + 100000n > ceil) ? "1" : "0"}`);
 console.log(`NEW_CEIL=${(funded + 50000000n).toString()}`);
 ' "$CH_POL_JSON")
 eval "$POLICY_VARS"
 
 if [[ -n "$ACTIVE_CH" ]]; then
   echo "      [INFO] Reclaiming stale open channel $ACTIVE_CH..."
-  stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- start_channel_reclaim --channel_addr "$ACTIVE_CH" >/dev/null 2>&1 || true
-  if ! stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- finish_channel_refund --channel_addr "$ACTIVE_CH" >/dev/null 2>&1; then
+  quorum govern "$VAULT_1_ID" start_channel_reclaim "{\"channel_addr\":\"$ACTIVE_CH\"}" >/dev/null 2>&1 || true
+  if ! quorum govern "$VAULT_1_ID" finish_channel_refund "{\"channel_addr\":\"$ACTIVE_CH\"}" >/dev/null 2>&1; then
     echo "      Waiting ~65s for 12-ledger refund waiting period on stale channel..."
     sleep 65
-    stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- finish_channel_refund --channel_addr "$ACTIVE_CH" >/dev/null 2>&1 || true
+    quorum govern "$VAULT_1_ID" finish_channel_refund "{\"channel_addr\":\"$ACTIVE_CH\"}" >/dev/null 2>&1 || true
   fi
   stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- reconcile_closed_channel --channel_addr "$ACTIVE_CH" >/dev/null 2>&1 || true
 fi
 
 if [[ "$NEED_CEIL_BUMP" == "1" ]]; then
   echo "      Bumping Bucket #103 budget ceiling to $NEW_CEIL stroops..."
-  stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- \
-    configure_channel_policy --token "$USDC_TOKEN_ID" --channel_factory "$CHANNEL_FACTORY_ID" \
-    --allowed_recipients "[\"$RECIPIENT_ADDR\"]" \
-    --budget_ceiling "$NEW_CEIL" --refund_waiting_period 12 >/dev/null 2>&1
+  quorum govern "$VAULT_1_ID" configure_channel_policy "{\"token\":\"$USDC_TOKEN_ID\",\"channel_factory\":\"$CHANNEL_FACTORY_ID\",\"allowed_recipients\":[\"$RECIPIENT_ADDR\"],\"budget_ceiling\":\"$NEW_CEIL\",\"refund_waiting_period\":12}" >/dev/null
 fi
 
 B103_BAL=$(stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=no -- get_bucket_balance --mux_id 103 --token "$USDC_TOKEN_ID" | tr -d '"\r\n ')
-if [[ "${B103_BAL:-0}" -lt 1000000 ]]; then
-  echo "ERROR: Bucket #103 USDC balance ($B103_BAL) < 1000000 stroops. Deposit or allocate funds first." >&2
+if [[ "${B103_BAL:-0}" -lt "$CHANNEL_DEPOSIT" ]]; then
+  echo "ERROR: Bucket #103 USDC balance ($B103_BAL) < $CHANNEL_DEPOSIT units. Deposit or allocate funds first." >&2
   exit 1
 fi
 B102_BAL=$(stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=no -- get_bucket_balance --mux_id 102 --token "$USDC_TOKEN_ID" | tr -d '"\r\n ')
@@ -259,15 +264,11 @@ fi
 VAULT_POLICY_JSON=$(stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=no -- get_policy | tr -d '\r')
 POLICY_EPOCH=$(node -e 'console.log(JSON.parse(process.argv[1]).epoch)' "$VAULT_POLICY_JSON")
 
-ZERO_HASH="0000000000000000000000000000000000000000000000000000000000000000"
-SESS77_PK=$(node -e 'console.log(JSON.parse(process.argv[1]).ed25519_pk)' "$(run_aegis_cli print-testnet-sign-payload --seed 77 --digest-hex "$ZERO_HASH")")
-COMMIT_JSON=$(run_aegis_cli print-testnet-sign-payload --seed 99 --digest-hex "$ZERO_HASH")
-COMMIT_PK=$(node -e 'console.log(JSON.parse(process.argv[1]).ed25519_pk)' "$COMMIT_JSON")
-COMMIT_SECRET_HEX=$(node -e 'console.log(Buffer.alloc(32, 99).toString("hex"))')
+SESSION_PK=$(json_field "$(quorum public)" session_pk)
 
-# Use deterministic unique commitment key per run by hashing (run_id || 99) so UsedCommitmentKey never collides across live runs
-RUN_NONCE=$(date +%s%3N 2>/dev/null || node -e 'console.log(Date.now())')
-COMMIT_SECRET_HEX=$(node -e 'console.log(require("crypto").createHash("sha256").update("ckey-" + process.argv[1]).digest("hex"))' "$RUN_NONCE")
+# Each channel gets its own random commitment key; the vault refuses to reuse one.
+RUN_NONCE=$(node -e 'console.log(Date.now())')
+COMMIT_SECRET_HEX=$(node -e 'console.log(require("crypto").randomBytes(32).toString("hex"))')
 COMMIT_PK=$(NODE_PATH="$MPP_STAGE_DIR/node_modules" node -e '
   const { Keypair } = require("@stellar/stellar-sdk");
   const kp = Keypair.fromRawEd25519Seed(Buffer.from(process.argv[1], "hex"));
@@ -275,14 +276,13 @@ COMMIT_PK=$(NODE_PATH="$MPP_STAGE_DIR/node_modules" node -e '
 ' "$COMMIT_SECRET_HEX")
 
 SESS_OK=0
-if SESS_OUT=$(stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=no -- get_session_key --pubkey "$SESS77_PK" 2>/dev/null); then
+if SESS_OUT=$(stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=no -- get_session_key --pubkey "$SESSION_PK" 2>/dev/null); then
   VALID_UNTIL_CHK=$(node -e 'const s=JSON.parse(process.argv[1]); console.log(!s.revoked && Number(s.valid_until_ledger) > Number(process.argv[2]) + 200 ? 1 : 0)' "$SESS_OUT" "$LATEST_LEDGER")
   SESS_OK="$VALID_UNTIL_CHK"
 fi
 if [[ "$SESS_OK" != "1" ]]; then
-  echo "      Renewing P27 app-layer session key (seed 77) on Bucket #102..."
-  stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- \
-    enroll_session_key --mux_id 102 --pubkey "$SESS77_PK" --valid_until_ledger $((LATEST_LEDGER + 100000)) >/dev/null 2>&1
+  echo "      Renewing the agent session key on Bucket #102..."
+  quorum govern "$VAULT_1_ID" enroll_session_key "{\"mux_id\":\"102\",\"pubkey\":\"0x$SESSION_PK\",\"valid_until_ledger\":$((LATEST_LEDGER + 100000))}" >/dev/null
 fi
 
 # Ensure Vault #2 (isolated fault demo vault) has fresh fault quote ($0.91)
@@ -303,7 +303,7 @@ PAY_OPEN_HEX=$(stellar contract invoke --id "$VAULT_1_ID" --source-account aegis
   --salt "$SALT_HEX" \
   --to "$RECIPIENT_ADDR" \
   --commitment_key "$COMMIT_PK" \
-  --initial_deposit 1000000 \
+  --initial_deposit "$CHANNEL_DEPOSIT" \
   --refund_waiting_period 12 \
   --mux_id 103 \
   --session_key_pk null | tr -d '"\r\n ')
@@ -311,7 +311,7 @@ PAY_OPEN_HEX=$(stellar contract invoke --id "$VAULT_1_ID" --source-account aegis
 DIGEST_OPEN=$(stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=no -- \
   compute_auth_digest --mux_id 103 --policy_epoch "$POLICY_EPOCH" --nonce "$RUN_NONCE" --valid_until_ledger "$VALID_UNTIL_SIG" --payload_hash "$PAY_OPEN_HEX" | tr -d '"\r\n ')
 
-SIG_OPEN_JSON=$(run_aegis_cli print-testnet-sign-payload --seed 7 --digest-hex "$DIGEST_OPEN")
+SIG_OPEN_JSON=$(quorum sign "$DIGEST_OPEN")
 SIG_OPEN=$(node -e '
   const j = JSON.parse(process.argv[1]);
   console.log(JSON.stringify({
@@ -328,7 +328,7 @@ SIG_OPEN=$(node -e '
 
 if ! OPEN_RAW=$(stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- \
   open_inference_channel --salt "$SALT_HEX" --to "$RECIPIENT_ADDR" --commitment_key "$COMMIT_PK" \
-  --initial_deposit 1000000 --sig "$SIG_OPEN" --session_key_pk null 2>&1); then
+  --initial_deposit "$CHANNEL_DEPOSIT" --sig "$SIG_OPEN" --session_key_pk null 2>&1); then
   echo "ERROR running open_inference_channel:" >&2
   echo "$OPEN_RAW" >&2
   exit 1
@@ -370,7 +370,7 @@ done
   CHANNEL_CONTRACT="$MPP_CHANNEL_ID" \
   COMMITMENT_SECRET="$COMMIT_SECRET_HEX" \
   CHUNKS=5 \
-  MAX_BUDGET_STROOPS=1000000 \
+  MAX_BUDGET_STROOPS="$CHANNEL_DEPOSIT" \
   MAX_LATENCY_MS=45000 \
   SOROBAN_RPC_URL="$RPC_URL" \
   OUT_JSON="$MPP_SUMMARY_PATH" \
@@ -394,7 +394,7 @@ echo "      Reconciled channel refund into Vault #1 (tx: $RECONCILE_TX)"
 echo "[4/6] Live Adversarial, Read-Only Audit Probe & Oracle Circuit-Breaker Checks..."
 if stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=no -- \
   open_inference_channel --salt "$SALT_HEX" --to "$RECIPIENT_ADDR" --commitment_key "$COMMIT_PK" \
-  --initial_deposit 1000000 --sig "$SIG_OPEN" --session_key_pk "\"${SESS77_PK}\"" >/dev/null 2>&1; then
+  --initial_deposit "$CHANNEL_DEPOSIT" --sig "$SIG_OPEN" --session_key_pk "\"${SESSION_PK}\"" >/dev/null 2>&1; then
   echo "ERROR: Expected session key to be rejected on open_inference_channel (#23)" >&2
   exit 1
 fi
@@ -412,10 +412,10 @@ PAY_PROBE_HEX=$(stellar contract invoke --id "$VAULT_1_ID" --source-account aegi
   --mux_id 102 \
   --policy_epoch "$POLICY_EPOCH" \
   --nonce "$NONCE_PROBE" \
-  --session_key_pk "\"${SESS77_PK}\"" | tr -d '"\r\n ')
+  --session_key_pk "\"${SESSION_PK}\"" | tr -d '"\r\n ')
 DIGEST_PROBE=$(stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=no -- \
   compute_auth_digest --mux_id 102 --policy_epoch "$POLICY_EPOCH" --nonce "$NONCE_PROBE" --valid_until_ledger "$VALID_UNTIL_SIG" --payload_hash "$PAY_PROBE_HEX" | tr -d '"\r\n ')
-SIG_PROBE_JSON=$(run_aegis_cli print-testnet-sign-payload --seed 77 --digest-hex "$DIGEST_PROBE")
+SIG_PROBE_JSON=$(quorum sign-session "$DIGEST_PROBE")
 SIG_PROBE=$(node -e '
   const j = JSON.parse(process.argv[1]);
   console.log(JSON.stringify({
@@ -435,7 +435,7 @@ if ! DENIED_CC_RAW=$(stellar contract invoke --id "$VAULT_1_ID" --source-account
   audit_cross_chain_attempt --rail 1 --mux_id 102 --destination_domain 999 \
   --recipient_hash "0000000000000000000000001111111111111111111111111111111111111111" \
   --burn_token "$USDC_TOKEN_ID" --amount 10000 --max_fee 0 \
-  --sig "$SIG_PROBE" --session_key_pk "\"${SESS77_PK}\"" 2>&1); then
+  --sig "$SIG_PROBE" --session_key_pk "\"${SESSION_PK}\"" 2>&1); then
   echo "ERROR running audit_cross_chain_attempt:" >&2
   echo "$DENIED_CC_RAW" >&2
   exit 1
@@ -469,13 +469,13 @@ if stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --
   execute_cross_chain_bridge --rail 3 --mux_id 102 --destination_domain 6 \
   --recipient_hash "0000000000000000000000001111111111111111111111111111111111111111" \
   --burn_token "$USDC_TOKEN_ID" --amount 10000 --max_fee 0 \
-  --sig "$SIG_PROBE" --session_key_pk "\"${SESS77_PK}\"" >/dev/null 2>&1; then
+  --sig "$SIG_PROBE" --session_key_pk "\"${SESSION_PK}\"" >/dev/null 2>&1; then
   echo "ERROR: Expected AxelarStub to fail with ErrRailStubOnly (#22)" >&2
   exit 1
 fi
 echo "      [STUB HONESTY #22] AxelarStub & unverified LayerZeroV2 (lz_endpoint=None) reject cleanly"
 
-echo "[5/6] Upgrade 1 Live (Bucket #102): Action-Bound Circle CCTP Domain 27 -> 6 Burn (0.01 USDC)..."
+echo "[5/6] Upgrade 1 Live (Bucket #102): Action-Bound Circle CCTP Domain 27 -> 6 Burn (10,000 units = 0.001 USDC)..."
 NONCE_CCTP=$((RUN_NONCE + 2))
 PAY_CCTP_HEX=$(stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=no -- \
   compute_bridge_payload_hash \
@@ -488,10 +488,10 @@ PAY_CCTP_HEX=$(stellar contract invoke --id "$VAULT_1_ID" --source-account aegis
   --mux_id 102 \
   --policy_epoch "$POLICY_EPOCH" \
   --nonce "$NONCE_CCTP" \
-  --session_key_pk "\"${SESS77_PK}\"" | tr -d '"\r\n ')
+  --session_key_pk "\"${SESSION_PK}\"" | tr -d '"\r\n ')
 DIGEST_CCTP=$(stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=no -- \
   compute_auth_digest --mux_id 102 --policy_epoch "$POLICY_EPOCH" --nonce "$NONCE_CCTP" --valid_until_ledger "$VALID_UNTIL_SIG" --payload_hash "$PAY_CCTP_HEX" | tr -d '"\r\n ')
-SIG_SESS77_JSON=$(run_aegis_cli print-testnet-sign-payload --seed 77 --digest-hex "$DIGEST_CCTP")
+SIG_SESSION_JSON=$(quorum sign-session "$DIGEST_CCTP")
 SIG_CCTP=$(node -e '
   const j = JSON.parse(process.argv[1]);
   console.log(JSON.stringify({
@@ -504,13 +504,13 @@ SIG_CCTP=$(node -e '
     pq_alg: 1,
     pq_sig: ""
   }));
-' "$SIG_SESS77_JSON" "$POLICY_EPOCH" "$NONCE_CCTP" "$VALID_UNTIL_SIG" "$PAY_CCTP_HEX")
+' "$SIG_SESSION_JSON" "$POLICY_EPOCH" "$NONCE_CCTP" "$VALID_UNTIL_SIG" "$PAY_CCTP_HEX")
 
 if ! CCTP_RAW=$(stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- \
   execute_cross_chain_bridge --rail 1 --mux_id 102 --destination_domain 6 \
   --recipient_hash "0000000000000000000000001111111111111111111111111111111111111111" \
   --burn_token "$USDC_TOKEN_ID" --amount 10000 --max_fee 0 \
-  --sig "$SIG_CCTP" --session_key_pk "\"${SESS77_PK}\"" 2>&1); then
+  --sig "$SIG_CCTP" --session_key_pk "\"${SESSION_PK}\"" 2>&1); then
   echo "ERROR running execute_cross_chain_bridge:" >&2
   echo "$CCTP_RAW" >&2
   exit 1
@@ -633,6 +633,10 @@ cat > "$LIVE_RUN_PATH" <<EOF
   "cctp_forward_tx": null
 }
 EOF
+
+if [[ "$UPDATE_DEPLOYMENTS" == "true" ]]; then
+  node "$ROOT_DIR/scripts/update-readme.mjs"
+fi
 
 echo ""
 echo "[PASS] Always-Live Protocol 30 Judge Gate completed in ${ELAPSED}s!"

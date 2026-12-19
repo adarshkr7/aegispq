@@ -1,148 +1,134 @@
-# AegisPQ: Post-Quantum Policy Engine for Autonomous Cross-Chain Treasuries & Pay-Per-Token AI Agents
+# AegisPQ
 
-> **Stellar Hacks: Full Orbit — Protocol 30 ("Bell") Testnet Prototype** *(not audited, not production-ready, and not end-to-end quantum-proof — see the PQ & pause boundary disclosures below)*.
->
-> Integrates all three 2026 Stellar pillars in one verifiable treasury architecture:
-> 1. **Protocol 30 Quantum & Isolation Custody (`AegisVault` + `FleetBeacon`):** Action-bound `CAP-87` hybrid `Ed25519 + ML-DSA-65` quorum, `CAP-84` `W...` muxed sub-treasuries backed by per-bucket internal token ledgers (`#101` Reserve, `#102` Cross-Chain Treasury, `#103` AI Inference), and `P28 / CAP-85` timelocked fleet emergency pause & opt-out veto.
-> 2. **MPP Pay-Per-Token AI Streaming (`@stellar/mpp` + `one-way-channel`):** Vault-governed USDC channel funding (`#103`) to allowlisted recipients, unique session `commitment_key` off-chain HTTP `402` vouchers with persistent server-side state (`createFileAtomicStore`), 1-tx close + reconciliation, and PQ-gated open/top-ups (`ERR_PQ_ESCALATION_REQUIRED = 23`).
-> 3. **Cross-Chain Treasury Router & Oracle Guard (`Circle CCTP V2`):** `CrossChainPolicy` domain/recipient allowlists + bounded sliding-window rate limits (`#102`), app-layer P27 delegated session key threshold escalation, live `TokenMessengerMinter::deposit_for_burn_with_hook` + Circle Iris V2 attestation, and dual-oracle circuit breaker (`Reflector` + `Chainlink` live + isolated `Vault #2` fault fixture), with `LayerZero V2` & `Axelar` honestly gated as stubs (`ERR_RAIL_STUB_ONLY = 22`).
+**A Stellar treasury that keeps working after Ed25519 is broken.**
 
----
+Every Stellar account is protected by Ed25519, which a large quantum computer could forge. AegisPQ is a smart-contract vault where a payment, a new signing key or a code upgrade needs **two** signatures: Ed25519 and ML-DSA-65, the post-quantum standard that Protocol 30 can verify natively (CAP-87). Breaking one is not enough.
 
-## Architecture
+![The AegisPQ console refusing a payment that is missing its post-quantum signature](./docs/console.png)
 
-```
-                         Human Governance Quorum
-            [Action-Bound Ed25519 + CAP-87 ML-DSA-65 (tag+epoch+nonce+expiry)]
-                                     |
-         +---------------------------+---------------------------+
-         |                           |                           |
-         v                           v                           v
-  [CAP-84 Bucket #101]      [CAP-84 Bucket #102]       [CAP-84 Bucket #103]
-  Per-Bucket Ledger         Per-Bucket Ledger          Per-Bucket Ledger
-   Reserve Treasury          Cross-Chain Agent          MPP AI Inference
-   (PQ Hybrid Locked)       (Bounded Sliding Win)      (Allowlisted Channel)
-         |                           |                           |
-         |                   +-------+-------+                   v
-         |                   |  OracleGuard  |          channel_factory::open
-         |                   | Reflector +   |          (verified token delta)
-         |                   | Chainlink     |                   |
-         |                   +-------+-------+                   v
-         |                           |                  [one-way-channel]
-         |           +---------------+-------+       402 Vouchers    1-Tx Close
-         |           |                       |       (Ed25519 off-ch)& Reconcile
-         |           v                       v           |            |
-         |    [Circle CCTP V2]       [LZ / Axelar]       v            v
-         |    deposit_for_burn       ERR_RAIL_STUB   Node Proxy   Vault #1
-         |    + Iris V2 Attest        (code = 22)    (/v1/infer)  Bucket #103
-         |
-         v
-  [FleetBeacon (P28/CAP-85)] --> Emergency Pause / Timelock / Opt-Out Veto
-                                 (Blocks new opens/top-ups; reclaim/refund stays open)
-```
+## How to run
 
----
+You need [Node.js](https://nodejs.org) 22.12 or newer. No wallet, keys, environment variables or Rust.
 
-## Implemented / Partial / Stubbed (Honest Disclosure)
-
-| Component | Status | Implementation & Honest Scope |
-|---|---|---|
-| **Action-Bound Hybrid `Ed25519 + ML-DSA-65` Custody** | **IMPLEMENTED (LIVE ON TESTNET)** | Custom signatures derive internal canonical action hashes bound to method tag, network ID, vault address, bucket, epoch, session key, nonce, expiry ledger, and all action arguments; `__check_auth` uses a separate tag restricted to self-governance `ContractContext` calls. Built on **unaudited** `soroban-sdk v30.0.0`. `HybridInit` permits dual-or-single bootstrap before monotonic transition to `HybridEnforced` / `PqOnly`. |
-| **`CAP-84` Muxed Buckets & Per-Bucket Token Ledger** | **IMPLEMENTED (LIVE ON TESTNET)** | `BucketBalance(mux_id, token)` + `TotalAllocatedBalance(token)` segregate USDC/SAC allocations inside `AegisVault`. All spends, bridges, and channel openings debit only the target bucket after verified balance deltas; unsolicited transfers do not silently credit any bucket. *(Mux IDs alone do not separate contract balances at the token level; isolation is enforced by `AegisVault`'s internal bucket ledger.)* |
-| **MPP Streaming Governance (`#103`) & Persistent Proxy** | **IMPLEMENTED (LIVE ON TESTNET)** | Uses `@stellar/mpp@^0.7.1` (`mppx@^0.6.29`, `@stellar/stellar-sdk@^15.1.0`) + **unaudited** `stellar-experimental/one-way-channel` (pinned commit `25dea1b`). Enforces allowlisted recipients, unused single-channel commitment keys, multi-channel reconciliation, mandatory `MPP_SECRET_KEY` (>=32 chars), cross-process `.lock` serialization + `fsyncSync` temp-file rename (`createFileAtomicStore`, noting OS/disk cache limits on sudden power loss), and `MAX_BODY_BYTES` (64 KiB, HTTP `413`) before payment middleware. |
-| **Bounded Sliding-Window Quota & Strict Zero-Write Probes** | **IMPLEMENTED (LIVE ON TESTNET)** | `SlidingWindowState` maintains a bounded 32-bucket rolling window shared intentionally across spend + bridge on `#102` (`execute_spend` disabled on `#103` while `ChannelPolicy` active). `audit_cross_chain_attempt`, `get_policy`, `probe_oracle_guard`, and `FleetBeacon::get_vault_state` perform zero storage writes and zero TTL mutations. |
-| **Dual-Oracle Guard (`Reflector` + `Chainlink`) & Fault Demo** | **IMPLEMENTED (LIVE + ISOLATED FIXTURE)** | Immutable `is_demo_fault_only` flag rejects `MockFaultOracle` in live `Vault #1` (`ERR_INVALID_ORACLE_CONFIG = 30`). Live `Vault #1` requires exact `spec.decimals == on_chain_decimals` for both `Reflector` (`14`) and `Chainlink` (`18`, scaled `1e8`, `max_staleness_secs = 172800` for testnet heartbeat) and enforces the breaker during actual `execute_cross_chain_bridge` (`ERR_ORACLE_SPREAD_EXCEEDED = 19` shown via isolated demo `Vault #2` at `$0.91`). |
-| **`FleetBeacon` (`P28 / CAP-85`) & TTL Lifecycle Guard** | **IMPLEMENTED (LIVE ON TESTNET)** | Admin-authenticated init/upgrade activation; `dispatch_vault_upgrades` invokes `AegisVault::apply_fleet_upgrade` end-to-end on eligible vaults after timelock, while `activate_fleet_upgrade` + `publish_shared_executable_ref` serve CAP-85 `ExternalRef`-bound vaults. `bump_vault_ttl` renews instance/policy/bucket state plus active `ApprovedChannel` & `UsedCommitmentKey`, supplemented by `bump_channel_ttl` and `bump_beacon_ttl`. Archived persistent records fail closed (`ErrChannelNotFound`) and recover via Soroban `RestoreFootprintOp`. |
-| **`Protocol 27` Delegated Session Keys** | **APP-LAYER SCOPED** | P27 provides protocol-level delegated auth primitives; TTL expiry (`valid_until_ledger`), revocation, mux scope, non-reusable commitment exclusion, and `pq_escalation_threshold` are enforced in [`session.rs`](./contracts/aegis-vault/src/session.rs). |
-| **Circle `CCTP V2` Bridge + Iris V2 & Inbound Forward** | **PARTIAL (BURN + IRIS LIVE; EVM MINT / INBOUND OFFLINE)** | Live Stellar Domain `27 -> 6` `TokenMessengerMinter::deposit_for_burn_with_hook` + Circle Iris Sandbox V2 `complete` attestation verified on testnet. `cctp_evm_mint_tx_hash` and `cctp_forward_tx_hash` remain `null` (requires funded Base Sepolia EVM gas/USDC; `--complete-evm-mint` supports `cast` & `viem`). Inbound CCTP V2 binary message parser, domain/token/recipient check, replay protection (`UsedInboundCctp`), and verified inflow delta credit are verified offline in `upgrade_invariants.rs`. |
-| **Proxy Inference Stream (`apps/mpp-proxy`)** | **DEMO LOCAL FALLBACK (OPTIONAL LLM)** | Default mode streams deterministic 10-token local sample chunks so offline & testnet judge runs need zero external LLM keys; **not real AI model inference**. Optional OpenAI-compatible LLM streaming activates only when `OPENAI_API_KEY` / `LLM_BASE_URL` env vars are supplied. |
-| **`LayerZero V2` & `AxelarStub` Adapters** | **STUBBED (UNVERIFIED)** | `lz_endpoint = None`; both adapters reject cleanly with `ERR_RAIL_STUB_ONLY (22)`. Zero LayerZero Testnet sends executed. |
-| **`SLH-DSA` Post-Quantum Adapter** | **STUBBED (INTERFACE ONLY)** | `AlgId::SlhDsaPlaceholder` rejects cleanly with `ERR_ALG_STUB_ONLY (10)` until native Stellar host verification lands. |
-
----
-
-## Critical Boundaries & Honest Disclosures
-
-- **Post-Quantum Boundary:** `CAP-87` `Ed25519 + ML-DSA-65` hybrid signatures protect `AegisVault` governance, bucket allocation, channel open/top-up approvals, and high-value bridges (`>= pq_escalation_threshold`). Once a Bucket `#103` `one-way-channel` is funded, per-token HTTP `402` streaming vouchers use the channel contract's classical **Ed25519** `commitment_key` signature—do **not** treat off-chain channel vouchers themselves as post-quantum.
-- **Channel Pause Exposure Limitation:** Calling `FleetBeacon::emergency_pause_vault` or `freeze_bucket(103)` immediately blocks new `open_inference_channel`, `top_up_inference_channel`, spends, and bridges, **but CANNOT revoke off-chain Ed25519 vouchers already signed up to `active_channel_exposure`**. `AegisVault` tracks `active_channel_exposure` explicitly and keeps `start_channel_reclaim`, `finish_channel_refund`, and `reconcile_closed_channel` active during pause so unspent channel funds can always be safely reclaimed after the 12-ledger waiting period.
-
----
-
-## Measured CAP-87 ML-DSA Soroban Footprint
-
-Measured inside `soroban-sdk v30.0.0` host budget during full hardened `execute_spend` execution (canonical action digest + Ed25519 + CAP-87 ML-DSA + bucket cap + per-bucket ledger debit + SAC transfer) via `cargo test --workspace -- --nocapture` and saved in [`./artifacts/bench-mldsa.md`](./artifacts/bench-mldsa.md):
-
-| Scheme | Public Key Bytes | Signature Bytes | CPU Instructions | Memory Bytes | Single-Tx Soroban Fit |
-|---|---:|---:|---:|---:|---|
-| Hybrid `Ed25519 + ML-DSA-44` | `1312` | `2420` | `3,251,374` | `327,579` | **YES** |
-| Hybrid `Ed25519 + ML-DSA-65` | `1952` | `3309` | `4,216,655` | `351,124` | **YES** |
-| Hybrid `Ed25519 + ML-DSA-87` | `2592` | `4627` | `5,810,415` | `388,410` | **YES** |
-
----
-
-## Clean-Clone Verification & One-Command Judge Path
-
-### Prerequisites
-- Rust `>= 1.92.0` (`rust-toolchain.toml` with `wasm32v1-none`)
-- `stellar-cli v30.0.1` (`v30.0.0+` required for Protocol 30)
-- `node >= 22.12.0`, `curl`, `bash`
-
-### 1. Clean-Clone Offline Gate (Zero Network Required)
 ```bash
 git clone https://github.com/adarshkr7/aegispq.git
 cd aegispq
-./scripts/judge-demo.sh --offline
+npm run demo
 ```
-Runs:
-- `24` Rust workspace unit, adversarial & seeded fuzz tests (`0` failures across `aegis-harness` [8], `upgrade_invariants` [10], `aegis-vault` [3], `fleet-beacon` [3]), including real Soroban authorization tree tests (no `mock_all_auths` for core invariants), action-binding mutation tests, cross-bucket ledger isolation, zero-TTL read-only probe assertions, sliding-window boundary drains, channel TTL archival & `bump_channel_ttl` recovery, end-to-end `FleetBeacon::dispatch_vault_upgrades`, oracle decimal mismatch rejection, and inbound CCTP replay/mint tests.
-- `apps/mpp-proxy` `npm test` (`5` passing tests: deterministic 10-token local fallback, mandatory `MPP_SECRET_KEY` check, real HTTP `402` signed cumulative vouchers + server restart persistence + stale voucher rejection across restart + settlement, concurrent multi-process file-lock serialization, and HTTP `413` body size cap before payment middleware).
-- Emits [`./artifacts/judge-report.json`](./artifacts/judge-report.json) and [`./artifacts/bench-mldsa.md`](./artifacts/bench-mldsa.md).
 
-### 2. Always-Live Protocol 30 Testnet Gate (`--fast` < 120s Target / Full Audit)
+In about a minute this deploys **your own vault** on Stellar testnet, makes a real payment from it, then attacks it eight ways. It prints an explorer link for each milestone and exits non-zero if any attack gets a result other than the expected refusal.
+
+To do the same in a browser and try your own payments, run `npm run console` and open <http://localhost:5173>.
+
+| Attack the demo runs | Who tries it | Why the vault refuses |
+|---|---|---|
+| Withdraw with only an Ed25519 signature | Quantum computer | `#3` both signatures are required |
+| Replace the ML-DSA key with only an Ed25519 signature | Quantum computer | `#3` both signatures are required |
+| Replace the ML-DSA key as the original admin | Stolen admin key | The admin has no authority after sealing |
+| Push new contract code through the fleet beacon | Stolen fleet-admin key | `#34` the quorum has not approved this code |
+| Raise the amount on an approved payment | Compromised relayer | `#29` payment differs from what was signed |
+| Submit a settled payment again | Compromised relayer | `#8` approval already used |
+| Use an approval against another bucket | Compromised agent | `#4` approval belongs to another bucket |
+| Pay over the limit with a valid quorum | Coerced signers | `#7` over the limit |
+
+The deployment, sealing and payment are real testnet transactions. The attacks are simulated by the network against your live contract, so they run the deployed code but are not submitted. "Quantum computer" means an attacker given a valid Ed25519 signature and no ML-DSA signature; nothing here breaks Ed25519.
+
+## Who it is for
+
+- **Treasuries that hold funds for years**: DAOs, foundations, asset issuers. An Ed25519 public key is visible on-chain from the first day, so an account that will matter in ten years needs a migration path before a quantum computer exists, not after.
+- **Teams giving AI agents money.** An agent gets a small, expiring allowance in its own bucket. Larger amounts need the quorum. A compromised agent can lose its allowance, not the treasury.
+
+A team adopts it by deploying a vault, moving funds into it, and sealing it. Nothing changes for the people they pay.
+
+## How it works
+
+```
+  Ed25519 + ML-DSA-65 quorum ──► AegisPQ vault
+     approves payments, limits,    ├─ Reserve bucket      hybrid payments
+     key changes and upgrades      ├─ Cross-chain bucket  Circle CCTP, agent allowance, price guard
+                                   └─ Agent bucket        pay-per-request AI channels (MPP)
+
+  Fleet beacon: can pause every vault at once; cannot change a vault's code without its quorum
+```
+
+1. **Sealing removes the classical back door.** A vault that checks post-quantum signatures on payments is still breakable if an ordinary admin account can swap the keys. Entering `HybridEnforced` makes the vault its own administrator: from then on every admin call goes through the contract's `__check_auth` and needs both signatures. The new quorum must co-sign the switch, which proves the ML-DSA key works before the old admin loses control.
+2. **Signatures are bound to one action.** The signed digest covers the network, vault, bucket, policy epoch, nonce, expiry and every argument.
+3. **Buckets limit the damage.** Each bucket has its own balance ledger and limits, and can be frozen alone. Buckets are addressable as muxed contract addresses (CAP-84).
+4. **Code upgrades need consent.** A fleet operator can propose an upgrade after a timelock; a sealed vault only accepts a WASM hash its quorum approved.
+
+One hybrid payment costs about 4.2M CPU instructions and fits in a normal Soroban transaction ([benchmark](./artifacts/bench-mldsa.md)).
+
+## What is finished and what is not
+
+| Part | Status |
+|---|---|
+| Hybrid payments, sealed governance, buckets, limits | Working on testnet |
+| Fleet pause and timelocked upgrades | Refusal of an unapproved upgrade shown on testnet. Pausing and approved upgrades are **covered by tests only** |
+| AI pay-per-request channels (`@stellar/mpp`) | Working on testnet. The demo server streams **fixed sample text**, not a model's output, unless you configure an OpenAI-compatible key |
+| CCTP from Stellar to Base Sepolia | Burn and Circle attestation work on testnet. The **mint on Base Sepolia has not been run** |
+| CCTP into Stellar | **Tested locally only**, against a stand-in for Circle's forwarder |
+| Price guard (Reflector + Chainlink) | Working on testnet. The failure case uses a **mock oracle** on a separate demo vault |
+| LayerZero, Axelar, SLH-DSA | **Not implemented.** Interface stubs that always return an error |
+
+Limits to know before relying on it:
+
+- **Not audited.** Neither are the `one-way-channel` contracts it builds on. Testnet only.
+- **AI channel vouchers are still Ed25519.** The quorum approves each channel's deposit, so a forged voucher can take at most that deposit. Pausing the vault cannot cancel vouchers already signed.
+- **The agent's session key is also Ed25519**, limited by expiry, bucket, destination allowlist and a threshold above which the quorum must sign.
+- **The quorum is one Ed25519 key plus one ML-DSA key.** There is no m-of-n, and losing either key locks the vault.
+- **`init_policy` is a separate transaction after deployment.** Someone could initialise your empty vault first; check `get_policy` before funding it.
+- The network itself, and the accounts paying fees, still use Ed25519.
+
+## For developers
+
+| Path | Contents |
+|---|---|
+| [`contracts/aegis-vault`](./contracts/aegis-vault) | The vault contract |
+| [`contracts/fleet-beacon`](./contracts/fleet-beacon) | Pause and upgrade coordination |
+| [`apps/console`](./apps/console) | TypeScript SDK, demo, operator CLI and browser console |
+| [`apps/mpp-proxy`](./apps/mpp-proxy) | HTTP 402 server and agent client |
+| [`crates/aegis-harness`](./crates/aegis-harness) | Adversarial and property tests |
+
+```ts
+const quorum = HybridQuorum.generate();
+await vault.seal(admin, quorum); // the admin account has no power after this
+
+const spend = { token, recipient, muxId: 101n, amount: 10_0000000n };
+const { epoch } = await vault.policy(admin.publicKey());
+await network.invoke(vault.spendCall(spend, await vault.signSpend(quorum, spend, epoch)), admin);
+```
+
+Run the tests (Rust 1.92+ with the `wasm32v1-none` target):
+
 ```bash
-# One-command fast live testnet judge gate (< 120s target; measured 112s):
-./scripts/judge-demo.sh --testnet --fast
-# Full gate (runs full Rust workspace tests + live Protocol 30 verification + Iris Sandbox check):
-./scripts/judge-demo.sh --testnet
-# Sync tracked deployments/testnet.json & artifacts cleanly:
-./scripts/judge-demo.sh --testnet --update-deployments
-# Optional: relay Circle Iris V2 attestation to Base Sepolia when EVM_RPC_URL + EVM_PRIVATE_KEY are set:
-./scripts/judge-demo.sh --testnet --complete-evm-mint
+cargo test --workspace                             # 29 tests
+(cd apps/console && npm ci && npm test)            # 9 tests
+(cd apps/mpp-proxy && npm ci && npm test)          # 5 tests
 ```
-*(Note: To deploy a fresh testnet instance from scratch with `deploy-testnet.sh`, ensure `aegis-deployer` has at least 3.5 Testnet USDC = 3,500,000 stroops from the Circle faucet).*
 
----
+### The long-running testnet deployment
 
-## Verified Live Protocol 30 Testnet Proof Manifest
+`npm run demo` covers custody. AI channels, CCTP and the price guard need testnet USDC, so they run on a vault we maintain. Its governance is sealed and its quorum key is not in this repository, so `./scripts/judge-demo.sh --testnet` only works for its maintainers; the transactions below are the evidence. To run your own, see [AGENTS.md](./AGENTS.md).
 
-All contract IDs, WASM build SHA-256 hashes, and live transaction receipts are indexed in [`deployments/testnet.json`](./deployments/testnet.json):
+<!-- deployment:start (generated by scripts/update-readme.mjs) -->
+| Contract | Explorer |
+|---|---|
+| Vault (sealed) | [`CBNRMV…SHN4IH`](https://stellar.expert/explorer/testnet/contract/CBNRMV4MIL6KKMPDLG4YR4LWWCHB4TWFDDSEUEQKANZJ43VLVISHN4IH) |
+| Price-fault demo vault (mock oracle, not sealed) | [`CB3O4L…LP3LHL`](https://stellar.expert/explorer/testnet/contract/CB3O4LOCOPQPNZCBUJHFPYBBXQSCFENQ4IQD6KCAAYAJCCP546LP3LHL) |
+| Fleet beacon | [`CBI33F…7NQR6K`](https://stellar.expert/explorer/testnet/contract/CBI33FABPP47ISA6GZB2RS6B6A6XFV7WO5DHMTJJ2REZJ3GZ3S7NQR6K) |
 
-- **Compiled `wasm32v1-none` Release Build SHA-256 Hashes & Pinned Channel Source:**
-  - `stellar-experimental/one-way-channel` commit: `25dea1b303495a7a4184af7605bbb7671ff08da6`
-  - `aegis_vault.wasm` (`77,316` bytes): `b7d14f6e32c7050b31b158fb871d0f45c02bc8031f0f5317d43ea3b3744aa3fa`
-  - `fleet_beacon.wasm` (`10,800` bytes): `4ee579c0fa26dd3d10ac9e73e3d7e20948f85ac44d4dd64f13f4ea5436dec9a5`
-  - `mock_fault_oracle.wasm` (`2,089` bytes): `a9981eb1950efd985bcde35eb5ee15712a20d6ad6d1a579a05d3caa112772ccb`
-  - `channel_factory.wasm` (`2,655` bytes): `3921ca1b9fe4ffc858121b3bb47713eb5186c80ef3b46c97b7bfba7570527bf4`
-  - `channel.wasm` (`12,385` bytes): `aec4018844380c755946487a0b8d25b9665d17373f75a2e5731f1e0d8f7a3565`
+| Transaction | Explorer |
+|---|---|
+| Governance sealed to the hybrid quorum | [`b8c20a…1bd436`](https://stellar.expert/explorer/testnet/tx/b8c20a3dbe75ab70cd5beeea639c3313f4ce6008b61e1c3d53b1edeb7a1bd436) |
+| AI channel opened with a hybrid signature | [`acd5c9…33fc73`](https://stellar.expert/explorer/testnet/tx/acd5c98220a74fec477dcc7c6abd2e083a508551c623da73ce4104781533fc73) |
+| AI channel closed after 5 paid requests | [`22faee…90046b`](https://stellar.expert/explorer/testnet/tx/22faee098486765e0401d4333289eaa9ae9a64a4f345d41ae39bcfff4990046b) |
+| Unspent deposit returned to the agent bucket | [`c7adf8…c2f9ad`](https://stellar.expert/explorer/testnet/tx/c7adf8a05ad00d54ae68a8288545340633257d9c770e84d4c2a257b4f4c2f9ad) |
+| CCTP burn to Base Sepolia, 0.001 USDC | [`91de44…1fe548`](https://stellar.expert/explorer/testnet/tx/91de4493f99e5859156bbcbf55c981cfa2bc0b1db8c178e2071e1b9b3d1fe548) |
+| Bridge to a disallowed domain refused and logged | [`1f69a5…281a0e`](https://stellar.expert/explorer/testnet/tx/1f69a52720c58306d53e17a09ac3a5cd094fe88456ccbbaa3ad2b1856c281a0e) |
+| Live Reflector and Chainlink prices agree | [`59abe7…24b88f`](https://stellar.expert/explorer/testnet/tx/59abe71157716eba1617c45c77cfc2994d3752b90a0ad39c58e02a68b624b88f) |
+| Mock price of $0.91 trips the guard | [`e15476…734112`](https://stellar.expert/explorer/testnet/tx/e15476af459b44b6d35573decb516c5c46472c18b97d053140584921f1734112) |
+<!-- deployment:end -->
 
-- **Redeployed Hardened Contracts (`deploy_ledger: 6309671`):**
-  - `AegisVault #1` *(Live Policy Vault, `is_demo_fault_only = false`)*: [`CASBYGQMMLGP6AATZ6FBQSRSRUBF73UIZ7WPO4O7K7MSRO4IDSCEJD6F`](https://stellar.expert/explorer/testnet/contract/CASBYGQMMLGP6AATZ6FBQSRSRUBF73UIZ7WPO4O7K7MSRO4IDSCEJD6F)
-  - `AegisVault #2` *(Isolated Fault Demo Vault, `is_demo_fault_only = true`)*: [`CAUSQT4CI3P2REWI6MCDWDLRCEITNQNKTVGP27KIXSNVDK3QJ2C6QQHC`](https://stellar.expert/explorer/testnet/contract/CAUSQT4CI3P2REWI6MCDWDLRCEITNQNKTVGP27KIXSNVDK3QJ2C6QQHC)
-  - `FleetBeacon`: [`CBPLRCPLOFLHFQEYNZDGDVOY73LVQA4KRRPDKGTKTPO5XXO44FOIRKAZ`](https://stellar.expert/explorer/testnet/contract/CBPLRCPLOFLHFQEYNZDGDVOY73LVQA4KRRPDKGTKTPO5XXO44FOIRKAZ)
-  - `one-way-channel` Factory: [`CBXT3YIPVCAJC5PFJ4RDFZULCEI3V5OPVLFMUF3676UCBPNKQKMYZR62`](https://stellar.expert/explorer/testnet/contract/CBXT3YIPVCAJC5PFJ4RDFZULCEI3V5OPVLFMUF3676UCBPNKQKMYZR62)
-  - `MockFaultOracle` *(Isolated Fault Fixture)*: [`CBPFBMIZXQAAUOGI36UUOBT5N23GNOUG5KIM4TDBKHMQWZUESXUJBQEE`](https://stellar.expert/explorer/testnet/contract/CBPFBMIZXQAAUOGI36UUOBT5N23GNOUG5KIM4TDBKHMQWZUESXUJBQEE)
-  - `Testnet USDC SAC`: [`CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA`](https://stellar.expert/explorer/testnet/contract/CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA)
-  - `Circle TokenMessengerMinter` (Domain `27`): [`CDNG7HXAPBWICI2E3AUBP3YZWZELJLYSB6F5CC7WLDTLTHVM74SLRTHP`](https://stellar.expert/explorer/testnet/contract/CDNG7HXAPBWICI2E3AUBP3YZWZELJLYSB6F5CC7WLDTLTHVM74SLRTHP)
-  - `Circle CctpForwarder`: [`CA66Q2WFBND6V4UEB7RD4SAXSVIWMD6RA4X3U32ELVFGXV5PJK4T4VSZ`](https://stellar.expert/explorer/testnet/contract/CA66Q2WFBND6V4UEB7RD4SAXSVIWMD6RA4X3U32ELVFGXV5PJK4T4VSZ)
-  - `Reflector Oracle`: [`CCYOZJCOPG34LLQQ7N24YXBM7LL62R7ONMZ3G6WZAAYPB5OYKOMJRN63`](https://stellar.expert/explorer/testnet/contract/CCYOZJCOPG34LLQQ7N24YXBM7LL62R7ONMZ3G6WZAAYPB5OYKOMJRN63)
-  - `Chainlink USDC/USD Proxy`: [`CBUF6IADAWPWIDWRTHJNINKXHG2UTIQ6TU2F2HRAXWAI7OT3KJPKK6O4`](https://stellar.expert/explorer/testnet/contract/CBUF6IADAWPWIDWRTHJNINKXHG2UTIQ6TU2F2HRAXWAI7OT3KJPKK6O4)
+## Licence
 
-- **Key Live Testnet Transactions (Synchronized Run — Matches [`deployments/testnet.json`](./deployments/testnet.json), [`judge-report.json`](./artifacts/judge-report.json), [`mpp-session.json`](./artifacts/mpp-session.json) & [`testnet-live-run.json`](./artifacts/testnet-live-run.json)):**
-  - **Action-Bound `open_inference_channel` (`Bucket #103`):** [`CDVWVJAEOH7FOVVA4K4FQK6YLSB3CYXQNMVXR4ZN5TKZOC3OI4KDODTS`](https://stellar.expert/explorer/testnet/contract/CDVWVJAEOH7FOVVA4K4FQK6YLSB3CYXQNMVXR4ZN5TKZOC3OI4KDODTS) *(open tx [`b77f9bebb2d6e1e895f833f38d6ed3b10b6fea56e90921d0b8a3e42d818310ab`](https://stellar.expert/explorer/testnet/tx/b77f9bebb2d6e1e895f833f38d6ed3b10b6fea56e90921d0b8a3e42d818310ab))*
-  - **MPP 5-Chunk Streaming Close + Refund (`1,000,000` deposited, `5,000` paid, `995,000` refunded in 1 tx):** [`5fc92da225c1c0437eab565f939b787e992095a263bcf5439ff95659c7b16cc8`](https://stellar.expert/explorer/testnet/tx/5fc92da225c1c0437eab565f939b787e992095a263bcf5439ff95659c7b16cc8)
-  - **Reconcile Closed Channel into `Vault #1` (`Bucket #103`):** [`b7b4cd6fb0173a7ac8846901a83597c124567bf6a47cd4942258cb3ea341c33d`](https://stellar.expert/explorer/testnet/tx/b7b4cd6fb0173a7ac8846901a83597c124567bf6a47cd4942258cb3ea341c33d)
-  - **Read-Only Out-of-Policy Domain `999` Blocked (`ERR_DOMAIN_DENIED = 20`, `SlidingWindowState` unchanged & zero TTL extension):** [`c7899bfeeeed9c8206ade17a62e5a9e743c658ae14276955f33f161771383053`](https://stellar.expert/explorer/testnet/tx/c7899bfeeeed9c8206ade17a62e5a9e743c658ae14276955f33f161771383053)
-  - **Live Dual-Oracle Pass (`Vault #1`: `Reflector` + `Chainlink USDC/USD`, `decimals=18`, spread <= `150 bps`):** [`cc85dd1feb582ee18e961cf83b52c2957cd77e62314f1f999f0a6e10b5631fe6`](https://stellar.expert/explorer/testnet/tx/cc85dd1feb582ee18e961cf83b52c2957cd77e62314f1f999f0a6e10b5631fe6)
-  - **Isolated Fault Demo Breaker (`Vault #2`: `Reflector` + `MockFaultOracle` `$0.91` -> `ERR_ORACLE_SPREAD_EXCEEDED = 19`):** [`70ed2792df5e48a72fad41af726ea516e0e6ad52b39d002bbecd0496e46b3c5e`](https://stellar.expert/explorer/testnet/tx/70ed2792df5e48a72fad41af726ea516e0e6ad52b39d002bbecd0496e46b3c5e)
-  - **Action-Bound Circle CCTP Domain `27 -> 6` Burn (`deposit_for_burn_with_hook`, Iris Sandbox `complete`):** [`34a660c38a3efa218bade862c5157eb2513525ccb293ae6091f2adbf43ccf169`](https://stellar.expert/explorer/testnet/tx/34a660c38a3efa218bade862c5157eb2513525ccb293ae6091f2adbf43ccf169)
-  - **Destination EVM Mint (`cctp_evm_mint_tx_hash`) & Inbound Forward (`cctp_forward_tx_hash`):** `null` *(requires funded Base Sepolia EVM gas/USDC to submit `receiveMessage()` & initiate EVM -> Stellar inbound burn; `--complete-evm-mint` supports both `cast` and `viem`)*
+[Apache 2.0](./LICENSE). Built for Stellar Hacks: Full Orbit, December 2026.
