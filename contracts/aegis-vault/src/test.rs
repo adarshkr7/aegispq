@@ -33,7 +33,9 @@ pub struct StubFleetBeacon;
 #[contractimpl]
 impl StubFleetBeacon {
     pub fn set_paused(env: Env, paused: bool) {
-        env.storage().instance().set(&StubBeaconKey::Paused, &paused);
+        env.storage()
+            .instance()
+            .set(&StubBeaconKey::Paused, &paused);
     }
 
     pub fn get_vault_state(env: Env, _vault: Address) -> BeaconVaultState {
@@ -176,11 +178,19 @@ fn test_vault_spend_and_cap_enforcement() {
         nonce: 1,
         valid_until_ledger: valid_until,
         payload_hash: ph_over,
-        ed25519_sig: Some(BytesN::from_array(&env, &ed_sk.sign(&dig_over.to_array()).to_bytes())),
+        ed25519_sig: Some(BytesN::from_array(
+            &env,
+            &ed_sk.sign(&dig_over.to_array()).to_bytes(),
+        )),
         pq_alg: AlgId::MlDsa65,
         pq_sig: Bytes::from_slice(
             &env,
-            &Into::<[u8; 3309]>::into(pq_sk.sign_deterministic(&dig_over.to_array(), MLDSA_CONTEXT).unwrap().encode()),
+            &Into::<[u8; 3309]>::into(
+                pq_sk
+                    .sign_deterministic(&dig_over.to_array(), MLDSA_CONTEXT)
+                    .unwrap()
+                    .encode(),
+            ),
         ),
     };
     assert_eq!(
@@ -199,11 +209,19 @@ fn test_vault_spend_and_cap_enforcement() {
         nonce: 2,
         valid_until_ledger: valid_until,
         payload_hash: ph_700,
-        ed25519_sig: Some(BytesN::from_array(&env, &ed_sk.sign(&dig_700.to_array()).to_bytes())),
+        ed25519_sig: Some(BytesN::from_array(
+            &env,
+            &ed_sk.sign(&dig_700.to_array()).to_bytes(),
+        )),
         pq_alg: AlgId::MlDsa65,
         pq_sig: Bytes::from_slice(
             &env,
-            &Into::<[u8; 3309]>::into(pq_sk.sign_deterministic(&dig_700.to_array(), MLDSA_CONTEXT).unwrap().encode()),
+            &Into::<[u8; 3309]>::into(
+                pq_sk
+                    .sign_deterministic(&dig_700.to_array(), MLDSA_CONTEXT)
+                    .unwrap()
+                    .encode(),
+            ),
         ),
     };
     assert_eq!(

@@ -1,7 +1,9 @@
-use aegis_vault::oracle_guard::{ChainlinkRound, ProxyReadError, ReflectorAsset, ReflectorPriceData};
+use aegis_vault::oracle_guard::{
+    ChainlinkRound, ProxyReadError, ReflectorAsset, ReflectorPriceData,
+};
 use soroban_sdk::{
-    contract, contractimpl, contracttype, token::Client as TokenClient, xdr::ToXdr, Address,
-    Bytes, BytesN, Env, String, I256,
+    contract, contractimpl, contracttype, token::Client as TokenClient, xdr::ToXdr, Address, Bytes,
+    BytesN, Env, String, I256,
 };
 
 // ---------------------------------------------------------------------------
@@ -59,7 +61,7 @@ impl MockOneWayChannel {
             .instance()
             .set(&ChKey::Deposited, &(dep + amount));
         if amount > 0 {
-            TokenClient::new(&env, &token).transfer(&from, &env.current_contract_address(), &amount);
+            TokenClient::new(&env, &token).transfer(&from, env.current_contract_address(), &amount);
         }
     }
 
@@ -103,7 +105,11 @@ impl MockOneWayChannel {
     pub fn close_start(env: Env) {
         let from: Address = env.storage().instance().get(&ChKey::From).unwrap();
         from.require_auth();
-        let wait: u32 = env.storage().instance().get(&ChKey::WaitPeriod).unwrap_or(0);
+        let wait: u32 = env
+            .storage()
+            .instance()
+            .get(&ChKey::WaitPeriod)
+            .unwrap_or(0);
         let eff = env.ledger().sequence().saturating_add(wait);
         env.storage().instance().set(&ChKey::CloseEffective, &eff);
     }
@@ -154,7 +160,10 @@ impl MockOneWayChannel {
     }
 
     pub fn refund_waiting_period(env: Env) -> u32 {
-        env.storage().instance().get(&ChKey::WaitPeriod).unwrap_or(0)
+        env.storage()
+            .instance()
+            .get(&ChKey::WaitPeriod)
+            .unwrap_or(0)
     }
 }
 
@@ -201,7 +210,14 @@ impl MockChannelFactory {
             .with_current_contract(deployment_salt)
             .deploy_contract(
                 soroban_sdk::ContractExecutable::Wasm(wasm_hash),
-                (token, from, commitment_key, to, amount, refund_waiting_period),
+                (
+                    token,
+                    from,
+                    commitment_key,
+                    to,
+                    amount,
+                    refund_waiting_period,
+                ),
             )
     }
 }
@@ -248,12 +264,21 @@ impl MockCctpMessenger {
         tc.transfer_from(&me, &caller, &me, &amount);
         tc.burn(&me, &amount);
 
-        let cnt: u32 = env.storage().instance().get(&CctpKey::BurnCount).unwrap_or(0);
-        env.storage().instance().set(&CctpKey::BurnCount, &(cnt + 1));
+        let cnt: u32 = env
+            .storage()
+            .instance()
+            .get(&CctpKey::BurnCount)
+            .unwrap_or(0);
+        env.storage()
+            .instance()
+            .set(&CctpKey::BurnCount, &(cnt + 1));
     }
 
     pub fn burn_count(env: Env) -> u32 {
-        env.storage().instance().get(&CctpKey::BurnCount).unwrap_or(0)
+        env.storage()
+            .instance()
+            .get(&CctpKey::BurnCount)
+            .unwrap_or(0)
     }
 }
 
@@ -288,7 +313,10 @@ impl MockCctpForwarder {
 
         let msg_hash: BytesN<32> = env.crypto().sha256(&message).into();
         let seen_key = CctpKey::SeenMessage(msg_hash);
-        assert!(!env.storage().persistent().has(&seen_key), "MessageAlreadyReceived");
+        assert!(
+            !env.storage().persistent().has(&seen_key),
+            "MessageAlreadyReceived"
+        );
         env.storage().persistent().set(&seen_key, &true);
 
         let mut amt_low = [0u8; 16];
@@ -301,10 +329,15 @@ impl MockCctpForwarder {
             *b = message.get(148 + 164 + 16 + (i as u32)).unwrap();
         }
         let fee_exec = i128::try_from(u128::from_be_bytes(fee_low)).unwrap();
-        let net = amount - fee_exec;
+        // Message amounts have 6 decimals; Circle mints 7-decimal Stellar USDC.
+        let net = (amount - fee_exec) * aegis_vault::bridge::CCTP_DECIMAL_SCALE;
         assert!(net > 0, "InvalidAmount");
 
-        let token: Address = env.storage().instance().get(&CctpKey::ForwardToken).unwrap();
+        let token: Address = env
+            .storage()
+            .instance()
+            .get(&CctpKey::ForwardToken)
+            .unwrap();
         let target: Address = env
             .storage()
             .instance()

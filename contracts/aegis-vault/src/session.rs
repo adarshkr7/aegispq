@@ -51,11 +51,7 @@ pub fn enroll_session_key_inner(
         return Err(AegisError::ErrKeyAlreadyUsed);
     }
     let key = DataKey::SessionKey(pubkey.clone());
-    if let Some(prev) = env
-        .storage()
-        .persistent()
-        .get::<_, AgentSessionKey>(&key)
-    {
+    if let Some(prev) = env.storage().persistent().get::<_, AgentSessionKey>(&key) {
         if prev.revoked {
             return Err(AegisError::ErrKeyAlreadyUsed);
         }

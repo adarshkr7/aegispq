@@ -9,6 +9,10 @@ pub const NONCE_TTL_MIN_MARGIN: u32 = 100_000;
 pub const MAX_SESSION_TTL_LEDGERS: u32 = 400_000;
 pub const MAX_SLIDING_WINDOW_BUCKETS: u32 = 32;
 
+/// Reserved `HybridSignature::mux_id` for self-governance signatures verified by `__check_auth`.
+/// It never names a funds bucket, so a governance signature cannot be confused with a spend.
+pub const GOVERNANCE_MUX_ID: u64 = 0;
+
 pub fn extend_instance_ttl(env: &Env) {
     env.storage()
         .instance()
@@ -251,4 +255,8 @@ pub enum DataKey {
     OraclePolicy,
     /// Replay protection for inbound CCTP V2 message hashes.
     UsedInboundCctp(BytesN<32>),
+    /// Vault-quorum consent to a fleet upgrade: proposed version -> exact WASM hash.
+    ApprovedUpgrade(u64),
+    /// Set once the vault delegates its code to a CAP-85 shared executable reference.
+    SharedExecutable,
 }

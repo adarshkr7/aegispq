@@ -83,6 +83,7 @@ fn setup_vault_and_beacon<'a>(
     (admin, beacon_id, vault, vault_id)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sign_spend_action(
     env: &Env,
     vault: &AegisVaultClient<'_>,
@@ -462,7 +463,18 @@ pub fn run_offline_verification_suite() -> OfflineReport {
             &Some(agent.ed25519_pk(&env)),
         );
         let d1 = vault.compute_auth_digest(&103u64, &2u64, &1u64, &500u32, &ph_bad);
-        let bad_sig = bundle.sign_hybrid(&env, AlgId::MlDsa44, 103, 2, 1, 500, ph_bad, &d1, true, false);
+        let bad_sig = bundle.sign_hybrid(
+            &env,
+            AlgId::MlDsa44,
+            103,
+            2,
+            1,
+            500,
+            ph_bad,
+            &d1,
+            true,
+            false,
+        );
         let sess_blocked = vault.try_open_inference_channel(
             &salt,
             &to,
@@ -484,7 +496,8 @@ pub fn run_offline_verification_suite() -> OfflineReport {
             &None,
         );
         let d2 = vault.compute_auth_digest(&103u64, &2u64, &2u64, &500u32, &ph_ok);
-        let ok_sig = bundle.sign_hybrid(&env, AlgId::MlDsa44, 103, 2, 2, 500, ph_ok, &d2, true, true);
+        let ok_sig =
+            bundle.sign_hybrid(&env, AlgId::MlDsa44, 103, 2, 2, 500, ph_ok, &d2, true, true);
         let ch_id = vault.open_inference_channel(&salt, &to, &ckey, &500_000i128, &ok_sig, &None);
         MockOneWayChannelClient::new(&env, &ch_id).set_fail_refund_on_close(&true);
         vault.start_channel_reclaim(&ch_id);
@@ -660,7 +673,11 @@ pub fn run_offline_verification_suite() -> OfflineReport {
 
         // Live vault rejects MockFaultOracle; divergent live Chainlink feed ($0.92 vs ~$0.9998) blocks bridge!
         let fault_id = env.register(MockFaultOracle, ());
-        MockFaultOracleClient::new(&env, &fault_id).init(&admin, &91_000_000i128, &1_797_515_650u64);
+        MockFaultOracleClient::new(&env, &fault_id).init(
+            &admin,
+            &91_000_000i128,
+            &1_797_515_650u64,
+        );
         let live_mock_blocked = vault.try_configure_oracle_guard(&OracleGuardPolicy {
             primary: OracleFeedSpec {
                 contract: ref_id,
@@ -724,6 +741,7 @@ pub fn run_offline_verification_suite() -> OfflineReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aegis_vault::state::GOVERNANCE_MUX_ID;
     use proptest::prelude::*;
     use soroban_sdk::{
         auth::{Context, ContractContext},
@@ -791,12 +809,17 @@ mod tests {
         vault.configure_bucket(&101u64, &1_000i128, &5_000i128, &false);
 
         let raw_payload = BytesN::from_array(&env, &[0x55u8; 32]);
-        let expected_digest =
-            vault.compute_check_auth_digest(&101u64, &2u64, &1u64, &500u32, &raw_payload);
+        let expected_digest = vault.compute_check_auth_digest(
+            &GOVERNANCE_MUX_ID,
+            &2u64,
+            &1u64,
+            &500u32,
+            &raw_payload,
+        );
         let valid_sig = bundle.sign_hybrid(
             &env,
             AlgId::MlDsa65,
-            101,
+            GOVERNANCE_MUX_ID,
             2,
             1,
             500,
@@ -808,7 +831,7 @@ mod tests {
         let ed_only = bundle.sign_hybrid(
             &env,
             AlgId::MlDsa65,
-            101,
+            GOVERNANCE_MUX_ID,
             2,
             2,
             500,
@@ -848,11 +871,12 @@ mod tests {
         );
 
         // Action-auth signature MUST NOT replay into __check_auth
-        let action_digest = vault.compute_auth_digest(&101u64, &2u64, &1u64, &500u32, &raw_payload);
+        let action_digest =
+            vault.compute_auth_digest(&GOVERNANCE_MUX_ID, &2u64, &1u64, &500u32, &raw_payload);
         let cross_domain_sig = bundle.sign_hybrid(
             &env,
             AlgId::MlDsa65,
-            101,
+            GOVERNANCE_MUX_ID,
             2,
             1,
             500,
@@ -894,12 +918,17 @@ mod tests {
 
         // Advance to PqOnly: classical-only or lingering ed25519_sig rejects, ML-DSA-only passes
         vault.advance_mode(&MigrationMode::PqOnly);
-        let pq_digest =
-            vault.compute_check_auth_digest(&101u64, &3u64, &9u64, &500u32, &raw_payload);
+        let pq_digest = vault.compute_check_auth_digest(
+            &GOVERNANCE_MUX_ID,
+            &3u64,
+            &9u64,
+            &500u32,
+            &raw_payload,
+        );
         let pq_only_sig = bundle.sign_hybrid(
             &env,
             AlgId::MlDsa65,
-            101,
+            GOVERNANCE_MUX_ID,
             3,
             9,
             500,

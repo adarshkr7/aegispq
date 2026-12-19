@@ -7,8 +7,9 @@ use soroban_sdk::{
         MockAuth, MockAuthInvoke,
     },
     token::{Client as TokenClient, StellarAssetClient as TokenAdminClient},
-    vec, xdr::ToXdr, Address, Bytes, BytesN, Env, IntoVal, MuxedAddress, String as SdkString,
-    Symbol,
+    vec,
+    xdr::ToXdr,
+    Address, Bytes, BytesN, Env, IntoVal, MuxedAddress, String as SdkString, Symbol,
 };
 
 use aegis_harness::crypto_helper::DemoSignerBundle;
@@ -43,11 +44,7 @@ struct HarnessCtx<'a> {
     recipient: Address,
 }
 
-fn setup_hybrid_vault<'a>(
-    seed: u8,
-    mint_amount: i128,
-    is_demo_fault_only: bool,
-) -> HarnessCtx<'a> {
+fn setup_hybrid_vault<'a>(seed: u8, mint_amount: i128, is_demo_fault_only: bool) -> HarnessCtx<'a> {
     let env = fast_env();
     env.mock_all_auths();
     env.cost_estimate().budget().reset_unlimited();
@@ -111,13 +108,9 @@ fn sign_payload_hybrid(
     use_pq: bool,
 ) -> HybridSignature {
     let epoch = ctx.vault.get_policy().epoch;
-    let digest = ctx.vault.compute_auth_digest(
-        &mux_id,
-        &epoch,
-        &nonce,
-        &valid_until_ledger,
-        &payload_hash,
-    );
+    let digest =
+        ctx.vault
+            .compute_auth_digest(&mux_id, &epoch, &nonce, &valid_until_ledger, &payload_hash);
     ctx.bundle.sign_hybrid(
         &ctx.env,
         AlgId::MlDsa44,
@@ -141,13 +134,9 @@ fn sign_session_payload(
     payload_hash: BytesN<32>,
 ) -> HybridSignature {
     let epoch = ctx.vault.get_policy().epoch;
-    let digest = ctx.vault.compute_auth_digest(
-        &mux_id,
-        &epoch,
-        &nonce,
-        &valid_until_ledger,
-        &payload_hash,
-    );
+    let digest =
+        ctx.vault
+            .compute_auth_digest(&mux_id, &epoch, &nonce, &valid_until_ledger, &payload_hash);
     let sig_raw = session.ed_sk.sign(&digest.to_array()).to_bytes();
     HybridSignature {
         mux_id,
@@ -165,12 +154,13 @@ fn address_32_bytes(env: &Env, addr: &Address) -> [u8; 32] {
     let xdr = addr.clone().to_xdr(env);
     let len = xdr.len();
     let mut out = [0u8; 32];
-    for i in 0..32 {
-        out[i] = xdr.get(len - 32 + (i as u32)).unwrap();
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = xdr.get(len - 32 + (i as u32)).unwrap();
     }
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_cctp_v2_message(
     env: &Env,
     msg_version: u32,
@@ -272,8 +262,7 @@ fn inv_mpp_channel_pq_topup_guard_and_refund_lifecycle() {
         &103u64,
         &None,
     );
-    let bad_recip_sig =
-        sign_payload_hybrid(&ctx, 103, 1, valid_until, ph_bad_recip, true, true);
+    let bad_recip_sig = sign_payload_hybrid(&ctx, 103, 1, valid_until, ph_bad_recip, true, true);
     assert_eq!(
         ctx.vault.try_open_inference_channel(
             &salt1,
@@ -411,8 +400,7 @@ fn inv_mpp_channel_pq_topup_guard_and_refund_lifecycle() {
         &103u64,
         &None,
     );
-    let sig_top_paused =
-        sign_payload_hybrid(&ctx, 103, 7, valid_until, ph_top_paused, true, true);
+    let sig_top_paused = sign_payload_hybrid(&ctx, 103, 7, valid_until, ph_top_paused, true, true);
     assert_eq!(
         ctx.vault
             .try_top_up_inference_channel(&chan1_id, &100_000i128, &sig_top_paused, &None),
@@ -449,8 +437,7 @@ fn inv_mpp_channel_pq_topup_guard_and_refund_lifecycle() {
         &103u64,
         &None,
     );
-    let sig_reuse_ckey =
-        sign_payload_hybrid(&ctx, 103, 8, valid_until, ph_reuse_ckey, true, true);
+    let sig_reuse_ckey = sign_payload_hybrid(&ctx, 103, 8, valid_until, ph_reuse_ckey, true, true);
     assert_eq!(
         ctx.vault.try_open_inference_channel(
             &salt2,
@@ -538,7 +525,8 @@ fn inv_pq_escalation_threshold_fleet_isolation_and_inbound_cctp() {
         },
     );
 
-    ctx.vault.enroll_session_key(&102u64, &session_pk, &1_050u32);
+    ctx.vault
+        .enroll_session_key(&102u64, &session_pk, &1_050u32);
     let valid_until = 1_500u32;
 
     let sign_session = |domain: u32, recip: &BytesN<32>, amt: i128, nonce: u64| {
@@ -695,18 +683,7 @@ fn inv_pq_escalation_threshold_fleet_isolation_and_inbound_cctp() {
 
     let fwd_32 = address_32_bytes(&ctx.env, &fwd_id);
     let bad_recip_32 = [0x99u8; 32];
-    let good_msg = build_cctp_v2_message(
-        &ctx.env,
-        1,
-        6,
-        27,
-        1,
-        [0u8; 32],
-        1,
-        fwd_32,
-        1_500_000,
-        0,
-    );
+    let good_msg = build_cctp_v2_message(&ctx.env, 1, 6, 27, 1, [0u8; 32], 1, fwd_32, 150_200, 200);
     let wrong_token = ctx
         .env
         .register_stellar_asset_contract_v2(Address::generate(&ctx.env))
@@ -720,8 +697,12 @@ fn inv_pq_escalation_threshold_fleet_isolation_and_inbound_cctp() {
     );
     // Empty attestation rejected
     assert_eq!(
-        ctx.vault
-            .try_receive_cctp_inbound(&102u64, &ctx.token_id, &good_msg, &Bytes::new(&ctx.env)),
+        ctx.vault.try_receive_cctp_inbound(
+            &102u64,
+            &ctx.token_id,
+            &good_msg,
+            &Bytes::new(&ctx.env)
+        ),
         Err(Ok(AegisError::ErrInvalidCctpMessage))
     );
     // Forged attestation fails inside forwarder without changing vault balance
@@ -758,15 +739,30 @@ fn inv_pq_escalation_threshold_fleet_isolation_and_inbound_cctp() {
             .try_receive_cctp_inbound(&102u64, &ctx.token_id, &zero_amt_msg, &valid_att),
         Err(Ok(AegisError::ErrInvalidCctpMessage))
     );
-    let bad_fee_msg =
-        build_cctp_v2_message(&ctx.env, 1, 6, 27, 6, [0u8; 32], 1, fwd_32, 100, 100);
+    let bad_fee_msg = build_cctp_v2_message(&ctx.env, 1, 6, 27, 6, [0u8; 32], 1, fwd_32, 100, 100);
     assert_eq!(
         ctx.vault
             .try_receive_cctp_inbound(&102u64, &ctx.token_id, &bad_fee_msg, &valid_att),
         Err(Ok(AegisError::ErrInvalidCctpMessage))
     );
 
-    // Valid inbound settles exactly 1_500_000 into Bucket #102
+    // Sub-micro amounts cannot be represented in a CCTP message and are rejected up front
+    assert_eq!(
+        ctx.vault.audit_cross_chain_attempt(
+            &BridgeRail::Cctp,
+            &102u64,
+            &6u32,
+            &good_recip,
+            &ctx.token_id,
+            &100_001i128,
+            &0i128,
+            &sign_session(6, &good_recip, 100_001, 70),
+            &Some(session_pk.clone()),
+        ),
+        AegisError::ErrInvalidAmount as u32
+    );
+
+    // (150_200 - 200 fee) six-decimal units settle as 1_500_000 seven-decimal units in #102
     let bal_before = ctx.vault.get_bucket_balance(&102u64, &ctx.token_id);
     let inbound = ctx
         .vault
@@ -1186,9 +1182,9 @@ fn inv_p0_canonical_action_binding_and_cross_method_replay() {
         &ctx.env,
         "WAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADCKU",
     );
-    let spend_ph = ctx
-        .vault
-        .compute_spend_payload_hash(&ctx.token_id, &recip1, &101u64, &1_000i128);
+    let spend_ph =
+        ctx.vault
+            .compute_spend_payload_hash(&ctx.token_id, &recip1, &101u64, &1_000i128);
     let spend_sig = sign_payload_hybrid(&ctx, 101, 1, 1_500, spend_ph, true, true);
 
     assert_eq!(
@@ -1375,7 +1371,7 @@ fn inv_p0_canonical_action_binding_and_cross_method_replay() {
             &6u32,
             &b_recip1,
             &ctx.token_id,
-            &500_001i128,
+            &500_010i128,
             &10i128,
             &b_sig,
             &None
@@ -1390,7 +1386,7 @@ fn inv_p0_canonical_action_binding_and_cross_method_replay() {
             &b_recip1,
             &ctx.token_id,
             &500_000i128,
-            &11i128,
+            &20i128,
             &b_sig,
             &None
         ),
@@ -1528,9 +1524,9 @@ fn inv_p0_per_bucket_balance_isolation_and_unsolicited_deposits() {
     );
 
     // Bucket #101 cannot overspend token_b or spend > its own allocation
-    let ph_101_b = ctx
-        .vault
-        .compute_spend_payload_hash(&token_b, &mux_rec, &101u64, &1_500_000i128);
+    let ph_101_b =
+        ctx.vault
+            .compute_spend_payload_hash(&token_b, &mux_rec, &101u64, &1_500_000i128);
     let sig_101_b = sign_payload_hybrid(&ctx, 101, 4, 1_500, ph_101_b, true, true);
     assert_eq!(
         ctx.vault
@@ -1656,7 +1652,10 @@ fn inv_p1_audit_probes_are_strictly_read_only() {
         &sig_ok,
         &Some(spk.clone()),
     );
-    assert_eq!(ctx.vault.get_sliding_window(&102u64).total_in_window, 400_000);
+    assert_eq!(
+        ctx.vault.get_sliding_window(&102u64).total_in_window,
+        400_000
+    );
     assert_eq!(
         ctx.vault.try_execute_cross_chain_bridge(
             &BridgeRail::Cctp,
@@ -1709,7 +1708,10 @@ fn inv_p1_audit_probes_are_strictly_read_only() {
             (
                 ctx.env.storage().instance().get_ttl(),
                 ctx.env.storage().persistent().get_ttl(&DataKey::Signers),
-                ctx.env.storage().persistent().get_ttl(&DataKey::Bucket(102)),
+                ctx.env
+                    .storage()
+                    .persistent()
+                    .get_ttl(&DataKey::Bucket(102)),
                 ctx.env
                     .storage()
                     .persistent()
@@ -1994,7 +1996,10 @@ fn inv_p1_ttl_archival_and_fail_closed_storage() {
 
     // Simulate persistent OraclePolicy entry archived/removed while PolicyConfig.oracle_configured == true
     ctx.env.as_contract(&ctx.vault_id, || {
-        ctx.env.storage().persistent().remove(&DataKey::OraclePolicy);
+        ctx.env
+            .storage()
+            .persistent()
+            .remove(&DataKey::OraclePolicy);
     });
     let ph_br = ctx.vault.compute_bridge_payload_hash(
         &BridgeRail::Cctp,
@@ -2055,9 +2060,14 @@ fn inv_p1_ttl_archival_and_fail_closed_storage() {
         &None,
     );
     let sig_ch = sign_payload_hybrid(&ctx, 103, 77, 1_500, ph_ch, true, true);
-    let ch_addr =
-        ctx.vault
-            .open_inference_channel(&csalt, &ctx.recipient, &ckey, &400_000i128, &sig_ch, &None);
+    let ch_addr = ctx.vault.open_inference_channel(
+        &csalt,
+        &ctx.recipient,
+        &ckey,
+        &400_000i128,
+        &sig_ch,
+        &None,
+    );
 
     ctx.env.ledger().with_mut(|l| l.sequence_number = 420_000);
     let (ch_ttl_before, ckey_ttl_before) = ctx.env.as_contract(&ctx.vault_id, || {
@@ -2074,8 +2084,10 @@ fn inv_p1_ttl_archival_and_fail_closed_storage() {
     });
 
     // bump_vault_ttl works cleanly without modifying policy and renews active channel recovery records
-    ctx.vault
-        .bump_vault_ttl(&vec![&ctx.env, 101u64, 102u64], &vec![&ctx.env, ctx.token_id]);
+    ctx.vault.bump_vault_ttl(
+        &vec![&ctx.env, 101u64, 102u64],
+        &vec![&ctx.env, ctx.token_id],
+    );
     let (ch_ttl_after, ckey_ttl_after) = ctx.env.as_contract(&ctx.vault_id, || {
         (
             ctx.env
@@ -2188,7 +2200,7 @@ fn inv_p2_real_soroban_auth_without_mock_all_auths() {
                     &beacon_id,
                     &2_000_000_000u64,
                     &10u32,
-                    &false
+                    &false,
                 )
                     .into_val(&env),
                 sub_invokes: &[],
@@ -2281,7 +2293,7 @@ proptest! {
 
     #[test]
     fn inv_rolling_window_split_drain(
-        micro_amt in 210_000i128..450_000i128,
+        micro_amt in (21_000i128..45_000i128).prop_map(|v| v * 10),
         bad_domain in 50u32..500u32,
         step_ledgers in 1u32..10u32,
     ) {

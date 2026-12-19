@@ -68,4 +68,8 @@ pub enum AegisError {
     ErrInvalidCctpMessage = 32,
     /// Commitment key or session key identifier has already been used or revoked.
     ErrKeyAlreadyUsed = 33,
+    /// Fleet upgrade lacks prior vault-quorum consent for this exact version and WASM hash.
+    ErrUpgradeNotApproved = 34,
+    /// Vault code is delegated to a CAP-85 shared executable, which a classical key could swap.
+    ErrSharedExecutableBound = 35,
 }

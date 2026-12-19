@@ -228,10 +228,7 @@ fn main() -> Result<()> {
                     .as_ref()
                     .map(|a| a.total_events_decoded)
                     .unwrap_or(0);
-            let offline_ok = offline
-                .as_ref()
-                .map(|o| o.status == "PASS")
-                .unwrap_or(true);
+            let offline_ok = offline.as_ref().map(|o| o.status == "PASS").unwrap_or(true);
             let status = if offline_ok && ev_audit.total_events_decoded > 0 {
                 "PASS".to_string()
             } else {
@@ -327,8 +324,7 @@ fn main() -> Result<()> {
             let client = reqwest::blocking::Client::builder()
                 .timeout(std::time::Duration::from_secs(15))
                 .build()?;
-            let deadline =
-                std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
 
             loop {
                 let resp = client.get(&url).send();
@@ -349,20 +345,26 @@ fn main() -> Result<()> {
                             }
                         }
                         if once {
-                            println!("{}", serde_json::to_string_pretty(&serde_json::json!({
-                                "url": url,
-                                "status": "pending",
-                                "raw": body
-                            }))?);
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "url": url,
+                                    "status": "pending",
+                                    "raw": body
+                                }))?
+                            );
                             return Ok(());
                         }
                     }
                     Ok(r) => {
                         if once {
-                            println!("{}", serde_json::to_string_pretty(&serde_json::json!({
-                                "url": url,
-                                "status": format!("http_{}", r.status().as_u16()),
-                            }))?);
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "url": url,
+                                    "status": format!("http_{}", r.status().as_u16()),
+                                }))?
+                            );
                             return Ok(());
                         }
                     }

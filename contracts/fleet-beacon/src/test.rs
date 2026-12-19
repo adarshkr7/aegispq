@@ -2,7 +2,10 @@ extern crate std;
 
 use soroban_sdk::{
     contract, contractimpl, contracttype,
-    testutils::{storage::Persistent as _, Address as _, EnvTestConfig, Ledger as _, MockAuth, MockAuthInvoke},
+    testutils::{
+        storage::Persistent as _, Address as _, EnvTestConfig, Ledger as _, MockAuth,
+        MockAuthInvoke,
+    },
     vec, Address, BytesN, Env, IntoVal, String,
 };
 
@@ -110,16 +113,22 @@ fn test_fleet_beacon_timelock_pause_and_veto() {
         l.sequence_number = 420_000;
     });
     let ttl_before = env.as_contract(&beacon_id, || {
-        env.storage().persistent().get_ttl(&BeaconKey::Vault(v1.clone()))
+        env.storage()
+            .persistent()
+            .get_ttl(&BeaconKey::Vault(v1.clone()))
     });
     let _ = beacon.get_vault_state(&v1);
     let ttl_after_read = env.as_contract(&beacon_id, || {
-        env.storage().persistent().get_ttl(&BeaconKey::Vault(v1.clone()))
+        env.storage()
+            .persistent()
+            .get_ttl(&BeaconKey::Vault(v1.clone()))
     });
     assert_eq!(ttl_after_read, ttl_before);
     beacon.bump_beacon_ttl(&vec![&env, v1.clone()]);
     let ttl_after_bump = env.as_contract(&beacon_id, || {
-        env.storage().persistent().get_ttl(&BeaconKey::Vault(v1.clone()))
+        env.storage()
+            .persistent()
+            .get_ttl(&BeaconKey::Vault(v1.clone()))
     });
     assert!(ttl_after_bump > ttl_after_read);
 }

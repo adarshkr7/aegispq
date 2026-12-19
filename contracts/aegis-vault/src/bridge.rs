@@ -1,9 +1,13 @@
-use soroban_sdk::{contractclient, symbol_short, token, xdr::ToXdr, Address, Bytes, BytesN, Env, Vec};
+use soroban_sdk::{
+    contractclient, symbol_short, token, xdr::ToXdr, Address, Bytes, BytesN, Env, Vec,
+};
 
 use crate::adapters::verify_hybrid_auth_core;
 use crate::channel_guard::ensure_fleet_and_bucket_active_read_only;
 use crate::error::AegisError;
-use crate::events::{emit_auth_deny, emit_bridge_in, emit_bridge_out, emit_lz_sync, emit_oracle_chk};
+use crate::events::{
+    emit_auth_deny, emit_bridge_in, emit_bridge_out, emit_lz_sync, emit_oracle_chk,
+};
 use crate::muxed::{
     check_and_record_bucket_spend, check_bucket_cap_read_only, compute_bridge_payload_hash,
     compute_domain_digest_v2, compute_policy_sync_payload_hash, credit_bucket_balance,
@@ -20,6 +24,9 @@ use crate::state::{
 
 pub const BUCKET_CROSS_CHAIN_ID: u64 = 102;
 pub const STELLAR_CCTP_DOMAIN: u32 = 27;
+/// Stellar USDC has 7 decimals; CCTP message amounts always have 6. Circle multiplies by this
+/// when minting on Stellar, and leaves any 7th-decimal remainder unburned on the way out.
+pub const CCTP_DECIMAL_SCALE: i128 = 10;
 
 #[contractclient(name = "TokenMessengerMinterClient")]
 pub trait TokenMessengerMinter {
@@ -173,7 +180,13 @@ fn merge_bucket_entry(
     Ok(())
 }
 
-pub fn build_cctp_hook_data(env: &Env, vault_addr: &Address, mux_id: u64, epoch: u64, nonce: u64) -> Bytes {
+pub fn build_cctp_hook_data(
+    env: &Env,
+    vault_addr: &Address,
+    mux_id: u64,
+    epoch: u64,
+    nonce: u64,
+) -> Bytes {
     let mut hook_data = Bytes::from_slice(env, b"AEGISPQ:");
     hook_data.append(&vault_addr.clone().to_xdr(env));
     hook_data.append(&Bytes::from_array(env, &mux_id.to_be_bytes()));
@@ -237,6 +250,10 @@ pub fn evaluate_cross_chain_read_only(
     }
 
     if amount <= 0 || max_fee < 0 || max_fee >= amount {
+        return Err(AegisError::ErrInvalidAmount);
+    }
+    // Circle would silently leave the 7th decimal behind, so the burn would not match the debit.
+    if amount % CCTP_DECIMAL_SCALE != 0 || max_fee % CCTP_DECIMAL_SCALE != 0 {
         return Err(AegisError::ErrInvalidAmount);
     }
 
@@ -389,17 +406,18 @@ pub fn execute_cross_chain_bridge_inner(
     );
 
     let min_finality_threshold: u32 = 1000;
-    TokenMessengerMinterClient::new(env, &check.cc_policy.cctp_messenger).deposit_for_burn_with_hook(
-        &vault_addr,
-        &amount,
-        &destination_domain,
-        &recipient_hash,
-        &burn_token,
-        &check.dest_caller,
-        &max_fee,
-        &min_finality_threshold,
-        &check.hook_data,
-    );
+    TokenMessengerMinterClient::new(env, &check.cc_policy.cctp_messenger)
+        .deposit_for_burn_with_hook(
+            &vault_addr,
+            &amount,
+            &destination_domain,
+            &recipient_hash,
+            &burn_token,
+            &check.dest_caller,
+            &max_fee,
+            &min_finality_threshold,
+            &check.hook_data,
+        );
     verify_vault_outflow_delta(env, &burn_token, before_bal, amount)?;
 
     if let Some((p1, p2, bps)) = check.oracle_res {
@@ -421,9 +439,15 @@ fn read_u32_be(bytes: &Bytes, offset: u32) -> Result<u32, AegisError> {
         return Err(AegisError::ErrInvalidCctpMessage);
     }
     let b0 = bytes.get(offset).ok_or(AegisError::ErrInvalidCctpMessage)?;
-    let b1 = bytes.get(offset + 1).ok_or(AegisError::ErrInvalidCctpMessage)?;
-    let b2 = bytes.get(offset + 2).ok_or(AegisError::ErrInvalidCctpMessage)?;
-    let b3 = bytes.get(offset + 3).ok_or(AegisError::ErrInvalidCctpMessage)?;
+    let b1 = bytes
+        .get(offset + 1)
+        .ok_or(AegisError::ErrInvalidCctpMessage)?;
+    let b2 = bytes
+        .get(offset + 2)
+        .ok_or(AegisError::ErrInvalidCctpMessage)?;
+    let b3 = bytes
+        .get(offset + 3)
+        .ok_or(AegisError::ErrInvalidCctpMessage)?;
     Ok(u32::from_be_bytes([b0, b1, b2, b3]))
 }
 
@@ -445,7 +469,11 @@ fn read_u256_as_i128(bytes: &Bytes, offset: u32) -> Result<i128, AegisError> {
         return Err(AegisError::ErrInvalidCctpMessage);
     }
     for i in 0..16 {
-        if bytes.get(offset + i).ok_or(AegisError::ErrInvalidCctpMessage)? != 0 {
+        if bytes
+            .get(offset + i)
+            .ok_or(AegisError::ErrInvalidCctpMessage)?
+            != 0
+        {
             return Err(AegisError::ErrInvalidCctpMessage);
         }
     }
@@ -505,7 +533,10 @@ pub fn receive_cctp_inbound_inner(
     let destination_domain = read_u32_be(&message, 8)?;
     let dest_caller = read_bytes32(env, &message, 108)?;
 
-    if msg_version != 1 || destination_domain != STELLAR_CCTP_DOMAIN || source_domain == STELLAR_CCTP_DOMAIN {
+    if msg_version != 1
+        || destination_domain != STELLAR_CCTP_DOMAIN
+        || source_domain == STELLAR_CCTP_DOMAIN
+    {
         return Err(AegisError::ErrInvalidCctpMessage);
     }
 
@@ -531,6 +562,7 @@ pub fn receive_cctp_inbound_inner(
     }
     let expected_net = burn_amount
         .checked_sub(fee_executed)
+        .and_then(|net| net.checked_mul(CCTP_DECIMAL_SCALE))
         .ok_or(AegisError::ErrInvalidCctpMessage)?;
 
     let vault_addr = env.current_contract_address();

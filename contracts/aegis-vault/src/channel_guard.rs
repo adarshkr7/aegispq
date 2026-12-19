@@ -39,8 +39,10 @@ pub trait FleetBeaconView {
     fn get_vault_state(env: &Env, vault: Address) -> BeaconVaultState;
 }
 
+#[allow(clippy::too_many_arguments)]
 #[contractclient(name = "ChannelFactoryClient")]
 pub trait ChannelFactory {
+    #[allow(clippy::too_many_arguments)]
     fn open(
         env: &Env,
         salt: BytesN<32>,
@@ -559,7 +561,7 @@ pub fn finish_channel_refund_inner(env: &Env, channel_addr: Address) -> Result<i
         || record
             .reclaimed
             .checked_add(delta)
-            .map_or(true, |tot| tot > record.funded)
+            .is_none_or(|tot| tot > record.funded)
     {
         return Err(AegisError::ErrInvalidChannelState);
     }
@@ -597,7 +599,10 @@ pub fn finish_channel_refund_inner(env: &Env, channel_addr: Address) -> Result<i
 /// Reconciles Bucket #103 state after the recipient calls `channel::close(amount, sig)`.
 /// Uses per-channel `ChannelRecord` accounting and verifies vault token surplus before crediting.
 /// Remains operational even while paused.
-pub fn reconcile_closed_channel_inner(env: &Env, channel_addr: Address) -> Result<i128, AegisError> {
+pub fn reconcile_closed_channel_inner(
+    env: &Env,
+    channel_addr: Address,
+) -> Result<i128, AegisError> {
     let mut policy: ChannelFundingPolicy = env
         .storage()
         .persistent()
@@ -613,10 +618,7 @@ pub fn reconcile_closed_channel_inner(env: &Env, channel_addr: Address) -> Resul
 
     let vault_addr = env.current_contract_address();
     let chan = OneWayChannelClient::new(env, &channel_addr);
-    if chan.from() != vault_addr
-        || chan.token() != record.token
-        || chan.to() != record.recipient
-    {
+    if chan.from() != vault_addr || chan.token() != record.token || chan.to() != record.recipient {
         return Err(AegisError::ErrInvalidChannelState);
     }
 

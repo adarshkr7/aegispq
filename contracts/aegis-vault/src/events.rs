@@ -14,6 +14,13 @@ pub struct ModeAdvEvent {
     pub epoch: u64,
 }
 
+/// Emitted when administration moves from the bootstrap account to the vault's own quorum.
+#[contractevent(topics = ["v1", "gov_sealed"])]
+pub struct GovSealedEvent {
+    pub previous_admin: soroban_sdk::Address,
+    pub epoch: u64,
+}
+
 #[contractevent(topics = ["v1", "spend_ok"])]
 pub struct SpendOkEvent {
     pub mux_id: u64,
@@ -221,14 +228,7 @@ pub fn emit_session_key(
     .publish(env);
 }
 
-pub fn emit_bridge_out(
-    env: &Env,
-    rail: u32,
-    domain: u32,
-    amount: i128,
-    used_pq: bool,
-    nonce: u64,
-) {
+pub fn emit_bridge_out(env: &Env, rail: u32, domain: u32, amount: i128, used_pq: bool, nonce: u64) {
     BridgeOutEvent {
         rail,
         domain,
@@ -274,6 +274,14 @@ pub fn emit_oracle_chk(
         p1_e8,
         p2_e8,
         bps_spread,
+    }
+    .publish(env);
+}
+
+pub fn emit_gov_sealed(env: &Env, previous_admin: soroban_sdk::Address, epoch: u64) {
+    GovSealedEvent {
+        previous_admin,
+        epoch,
     }
     .publish(env);
 }

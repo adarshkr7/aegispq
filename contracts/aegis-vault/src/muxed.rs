@@ -101,7 +101,10 @@ pub fn compute_channel_open_payload_hash(
     preimage.append(&to.clone().to_xdr(env));
     preimage.append(&commitment_key.clone().into());
     preimage.append(&Bytes::from_array(env, &initial_deposit.to_be_bytes()));
-    preimage.append(&Bytes::from_array(env, &refund_waiting_period.to_be_bytes()));
+    preimage.append(&Bytes::from_array(
+        env,
+        &refund_waiting_period.to_be_bytes(),
+    ));
     preimage.append(&Bytes::from_array(env, &mux_id.to_be_bytes()));
     append_session_identity(&mut preimage, session_key_pk);
     env.crypto().sha256(&preimage).into()

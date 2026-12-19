@@ -88,7 +88,8 @@ pub fn validate_oracle_policy_config(
         return Err(AegisError::ErrInvalidOracleConfig);
     }
 
-    if policy.primary.kind == policy.secondary.kind && policy.primary.feed_id == policy.secondary.feed_id
+    if policy.primary.kind == policy.secondary.kind
+        && policy.primary.feed_id == policy.secondary.feed_id
     {
         return Err(AegisError::ErrInvalidOracleConfig);
     }

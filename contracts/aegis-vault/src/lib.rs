@@ -31,24 +31,24 @@ use crate::channel_guard::{
 };
 use crate::error::AegisError;
 use crate::events::{
-    emit_auth_deny, emit_bucket_dep, emit_bucket_lock, emit_fleet_tick, emit_key_enrolled,
-    emit_mode_adv, emit_oracle_chk, emit_spend_ok,
+    emit_auth_deny, emit_bucket_dep, emit_bucket_lock, emit_fleet_tick, emit_gov_sealed,
+    emit_key_enrolled, emit_mode_adv, emit_oracle_chk, emit_spend_ok,
 };
 use crate::muxed::{
     check_and_record_bucket_spend, check_bucket_cap_read_only, compute_bridge_payload_hash,
     compute_channel_open_payload_hash, compute_channel_topup_payload_hash,
     compute_domain_digest_v2, compute_policy_sync_payload_hash, compute_spend_payload_hash,
-    credit_bucket_balance, debit_bucket_balance, get_bucket_balance,
-    get_total_allocated_balance, mark_nonce_used, validate_muxed_target, validate_sig_window,
-    verify_vault_outflow_delta, DOMAIN_TAG_ACTION_AUTH, DOMAIN_TAG_CHECK_AUTH,
+    credit_bucket_balance, debit_bucket_balance, get_bucket_balance, get_total_allocated_balance,
+    mark_nonce_used, validate_muxed_target, validate_sig_window, verify_vault_outflow_delta,
+    DOMAIN_TAG_ACTION_AUTH, DOMAIN_TAG_CHECK_AUTH,
 };
 use crate::oracle_guard::{check_oracle_guard_if_configured, validate_oracle_policy_config};
 use crate::session::{enroll_session_key_inner, revoke_session_key_inner};
 use crate::state::{
     extend_instance_ttl, extend_persistent_ttl, set_persistent_extended, AgentSessionKey, AlgId,
     BridgeRail, BucketCap, ChannelFundingPolicy, ChannelRecord, CrossChainPolicy, DataKey,
-    HybridSignature, MigrationMode, OracleGuardPolicy, PolicyConfig, SignerSet,
-    SlidingWindowState, WindowBucketEntry,
+    HybridSignature, MigrationMode, OracleGuardPolicy, PolicyConfig, SignerSet, SlidingWindowState,
+    WindowBucketEntry, GOVERNANCE_MUX_ID,
 };
 
 #[contract]
@@ -152,6 +152,12 @@ impl AegisVault {
         Ok(config.epoch)
     }
 
+    /// Moves the vault forward through the migration modes; it can never move back.
+    ///
+    /// Entering `HybridEnforced` or later also seals governance: the bootstrap admin is replaced
+    /// by the vault's own hybrid quorum, so no classical key can re-key or re-configure the vault
+    /// afterwards. The quorum must co-sign this call under the new mode and epoch, which proves
+    /// the ML-DSA key is usable before the bootstrap admin loses control.
     pub fn advance_mode(env: Env, target_mode: MigrationMode) -> Result<MigrationMode, AegisError> {
         let mut config = Self::load_policy(&env)?;
         config.admin.require_auth();
@@ -177,10 +183,29 @@ impl AegisVault {
             extend_persistent_ttl(&env, &DataKey::Signers);
         }
 
+        let epoch = config.epoch;
         env.storage().instance().set(&DataKey::Policy, &config);
         extend_instance_ttl(&env);
-        emit_mode_adv(&env, prev_mode, target_mode as u32, config.epoch);
+        Self::seal_governance_if_needed(&env, config)?;
+        emit_mode_adv(&env, prev_mode, target_mode as u32, epoch);
         Ok(target_mode)
+    }
+
+    /// Seals governance on a vault that reached `HybridEnforced` before sealing was automatic.
+    /// Both the current admin and the hybrid quorum must authorize. No-op if already sealed.
+    pub fn seal_governance(env: Env) -> Result<(), AegisError> {
+        let config = Self::load_policy(&env)?;
+        config.admin.require_auth();
+        if config.mode < MigrationMode::HybridEnforced {
+            return Err(AegisError::ErrInvalidQuorum);
+        }
+        Self::seal_governance_if_needed(&env, config)
+    }
+
+    /// True once only the vault's own hybrid quorum can administer it.
+    pub fn is_governance_sealed(env: Env) -> Result<bool, AegisError> {
+        let config = Self::load_policy_read_only(&env)?;
+        Ok(config.admin == env.current_contract_address())
     }
 
     pub fn configure_bucket(
@@ -353,8 +378,7 @@ impl AegisVault {
 
         // When Bucket #103 has ChannelPolicy configured, enforce that #103 funds
         // can only flow to allowlisted channel recipients via open/top_up.
-        if mux_id == BUCKET_INFERENCE_ID
-            && env.storage().persistent().has(&DataKey::ChannelPolicy)
+        if mux_id == BUCKET_INFERENCE_ID && env.storage().persistent().has(&DataKey::ChannelPolicy)
         {
             return Err(AegisError::ErrChannelActive);
         }
@@ -364,7 +388,8 @@ impl AegisVault {
             .persistent()
             .get(&DataKey::Bucket(mux_id))
             .ok_or(AegisError::ErrBucketNotConfigured)?;
-        let recipient_addr = validate_muxed_target(&recipient, mux_id, bucket.require_muxed_recipient)?;
+        let recipient_addr =
+            validate_muxed_target(&recipient, mux_id, bucket.require_muxed_recipient)?;
 
         check_bucket_cap_read_only(&env, mux_id, config.epoch, amount)?;
         if get_bucket_balance(&env, mux_id, &token) < amount {
@@ -459,7 +484,11 @@ impl AegisVault {
                 sig.valid_until_ledger,
                 &expected_payload_hash,
             );
-            if env.storage().persistent().has(&DataKey::UsedNonce(digest.clone())) {
+            if env
+                .storage()
+                .persistent()
+                .has(&DataKey::UsedNonce(digest.clone()))
+            {
                 return Err(AegisError::ErrReplayOrStaleEpoch);
             }
             verify_hybrid_auth_core(&env, &config, &signers, &digest, &sig)
@@ -497,6 +526,29 @@ impl AegisVault {
         Ok(())
     }
 
+    /// Records the vault quorum's consent to one fleet upgrade (exact version and WASM hash).
+    /// Required from `HybridEnforced` on, because the beacon admin is a classical account.
+    pub fn approve_fleet_upgrade(
+        env: Env,
+        proposed_version: u64,
+        wasm_hash: BytesN<32>,
+    ) -> Result<(), AegisError> {
+        let config = Self::load_policy(&env)?;
+        config.admin.require_auth();
+        set_persistent_extended(
+            &env,
+            &DataKey::ApprovedUpgrade(proposed_version),
+            &wasm_hash,
+        );
+        emit_fleet_tick(
+            &env,
+            symbol_short!("approved"),
+            proposed_version,
+            env.ledger().sequence(),
+        );
+        Ok(())
+    }
+
     pub fn apply_fleet_upgrade(
         env: Env,
         proposed_version: u64,
@@ -517,6 +569,15 @@ impl AegisVault {
             return Err(AegisError::ErrFleetVetoed);
         }
 
+        if config.mode >= MigrationMode::HybridEnforced {
+            let consent_key = DataKey::ApprovedUpgrade(proposed_version);
+            let approved: Option<BytesN<32>> = env.storage().persistent().get(&consent_key);
+            if approved.as_ref() != Some(&new_wasm_hash) {
+                return Err(AegisError::ErrUpgradeNotApproved);
+            }
+            env.storage().persistent().remove(&consent_key);
+        }
+
         env.deployer()
             .update_current_contract(ContractExecutable::Wasm(new_wasm_hash));
         extend_instance_ttl(&env);
@@ -530,9 +591,15 @@ impl AegisVault {
     }
 
     /// Binds this vault to its FleetBeacon's CAP-85 shared executable reference entry (`ExternalRef`).
+    ///
+    /// Only available before `HybridEnforced`: the reference owner can change the code at any
+    /// time, which would let the beacon's classical admin bypass the vault quorum.
     pub fn bind_shared_executable(env: Env, tag: String) -> Result<(), AegisError> {
         let config = Self::load_policy(&env)?;
         config.admin.require_auth();
+        if config.mode >= MigrationMode::HybridEnforced {
+            return Err(AegisError::ErrModeLocked);
+        }
         if config.pinned_wasm_hash.is_some() {
             return Err(AegisError::ErrFleetVetoed);
         }
@@ -545,6 +612,9 @@ impl AegisVault {
             return Err(AegisError::ErrFleetVetoed);
         }
 
+        env.storage()
+            .instance()
+            .set(&DataKey::SharedExecutable, &true);
         env.deployer()
             .update_current_contract(ContractExecutable::ExternalRef(ContractExecutableRef {
                 owner: config.fleet_beacon,
@@ -871,7 +941,10 @@ impl AegisVault {
             .ok_or(AegisError::ErrBucketNotConfigured)
     }
 
-    pub fn get_channel_record(env: Env, channel_addr: Address) -> Result<ChannelRecord, AegisError> {
+    pub fn get_channel_record(
+        env: Env,
+        channel_addr: Address,
+    ) -> Result<ChannelRecord, AegisError> {
         env.storage()
             .persistent()
             .get(&DataKey::ApprovedChannel(channel_addr))
@@ -1102,7 +1175,8 @@ impl AegisVault {
 
     pub fn probe_oracle_guard(env: Env) -> Result<u32, AegisError> {
         let config = Self::load_policy_read_only(&env)?;
-        let policy: Option<OracleGuardPolicy> = env.storage().persistent().get(&DataKey::OraclePolicy);
+        let policy: Option<OracleGuardPolicy> =
+            env.storage().persistent().get(&DataKey::OraclePolicy);
         if policy.is_none() && !config.oracle_configured {
             return Err(AegisError::ErrBucketNotConfigured);
         }
@@ -1118,6 +1192,27 @@ impl AegisVault {
                 Ok(code)
             }
         }
+    }
+
+    /// Hands administration to the vault's own quorum. The caller must already have authorized
+    /// the current admin and stored the mode/epoch the quorum signs under.
+    fn seal_governance_if_needed(env: &Env, mut config: PolicyConfig) -> Result<(), AegisError> {
+        let vault_addr = env.current_contract_address();
+        if config.mode < MigrationMode::HybridEnforced || config.admin == vault_addr {
+            return Ok(());
+        }
+        if env.storage().instance().has(&DataKey::SharedExecutable) {
+            return Err(AegisError::ErrSharedExecutableBound);
+        }
+        // Routes through `__check_auth`, which reads the stored mode and epoch.
+        vault_addr.require_auth();
+
+        let previous_admin = config.admin;
+        let epoch = config.epoch;
+        config.admin = vault_addr;
+        env.storage().instance().set(&DataKey::Policy, &config);
+        emit_gov_sealed(env, previous_admin, epoch);
+        Ok(())
     }
 
     fn load_policy_read_only(env: &Env) -> Result<PolicyConfig, AegisError> {
@@ -1184,7 +1279,12 @@ impl CustomAccountInterface for AegisVault {
             }
         }
 
-        ensure_fleet_and_bucket_active(&env, &config.fleet_beacon, signature.mux_id)?;
+        // Self-governance stays available while paused or quarantined, so the quorum can still
+        // rotate keys, unfreeze buckets and reclaim channels. Every outflow entry point does its
+        // own pause and quarantine checks.
+        if signature.mux_id != GOVERNANCE_MUX_ID {
+            return Err(AegisError::ErrMuxMismatch);
+        }
 
         let rem_ttl = validate_sig_window(&env, &signature)?;
         let raw_digest = BytesN::from_array(&env, &signature_payload.to_array());

@@ -30,9 +30,13 @@ impl MockFaultOracle {
             admin.require_auth();
             assert!(price_e8 > 0 && timestamp > 0, "invalid quote");
             env.storage().instance().set(&MockKey::Admin, &admin);
-            env.storage()
-                .instance()
-                .set(&MockKey::Quote, &SimQuote { price_e8, timestamp });
+            env.storage().instance().set(
+                &MockKey::Quote,
+                &SimQuote {
+                    price_e8,
+                    timestamp,
+                },
+            );
         }
     }
 
@@ -40,9 +44,13 @@ impl MockFaultOracle {
         let admin: Address = env.storage().instance().get(&MockKey::Admin).unwrap();
         admin.require_auth();
         assert!(price_e8 > 0 && timestamp > 0, "invalid quote");
-        env.storage()
-            .instance()
-            .set(&MockKey::Quote, &SimQuote { price_e8, timestamp });
+        env.storage().instance().set(
+            &MockKey::Quote,
+            &SimQuote {
+                price_e8,
+                timestamp,
+            },
+        );
     }
 
     pub fn read_quote(env: Env) -> SimQuote {
