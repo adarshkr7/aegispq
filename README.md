@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/logo/logo-dark.svg">
+  <img src="./docs/logo/logo.svg" alt="AegisPQ" width="360">
+</picture>
+
 # AegisPQ
 
 **A Stellar treasury that keeps working after Ed25519 is broken.**
