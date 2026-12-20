@@ -204,8 +204,14 @@ fn inv_mpp_channel_pq_topup_guard_and_refund_lifecycle() {
     let commitment_key_2 = BytesN::from_array(&ctx.env, &[0x98u8; 32]);
     let unapproved_recipient = Address::generate(&ctx.env);
 
-    ctx.vault
-        .configure_bucket(&103u64, &5_000_000i128, &10_000_000i128, &false);
+    ctx.vault.configure_bucket(
+        &103u64,
+        &ctx.token_id,
+        &5_000_000i128,
+        &10_000_000i128,
+        &17_280u32,
+        &false,
+    );
     ctx.vault
         .allocate_unallocated_to_bucket(&103u64, &ctx.token_id, &10_000_000i128);
 
@@ -500,10 +506,22 @@ fn inv_pq_escalation_threshold_fleet_isolation_and_inbound_cctp() {
     let good_recip = BytesN::from_array(&ctx.env, &[0xAAu8; 32]);
     let bad_recip = BytesN::from_array(&ctx.env, &[0xBBu8; 32]);
 
-    ctx.vault
-        .configure_bucket(&101u64, &500_000i128, &2_000_000i128, &false);
-    ctx.vault
-        .configure_bucket(&102u64, &5_000_000i128, &10_000_000i128, &false);
+    ctx.vault.configure_bucket(
+        &101u64,
+        &ctx.token_id,
+        &500_000i128,
+        &2_000_000i128,
+        &17_280u32,
+        &false,
+    );
+    ctx.vault.configure_bucket(
+        &102u64,
+        &ctx.token_id,
+        &5_000_000i128,
+        &10_000_000i128,
+        &17_280u32,
+        &false,
+    );
     ctx.vault
         .allocate_unallocated_to_bucket(&101u64, &ctx.token_id, &2_000_000i128);
     ctx.vault
@@ -850,8 +868,14 @@ fn inv_oracle_guard_dual_feed_and_fault_circuit_breaker() {
     let ctx = setup_hybrid_vault(15, 5_000_000, false);
     let cctp_id = ctx.env.register(MockCctpMessenger, ());
     let recip = BytesN::from_array(&ctx.env, &[0xCCu8; 32]);
-    ctx.vault
-        .configure_bucket(&102u64, &2_000_000i128, &5_000_000i128, &false);
+    ctx.vault.configure_bucket(
+        &102u64,
+        &ctx.token_id,
+        &2_000_000i128,
+        &5_000_000i128,
+        &17_280u32,
+        &false,
+    );
     ctx.vault
         .allocate_unallocated_to_bucket(&102u64, &ctx.token_id, &5_000_000i128);
     ctx.vault.configure_cross_chain(
@@ -1160,16 +1184,32 @@ fn inv_p0_canonical_action_binding_and_cross_method_replay() {
         .address();
     TokenAdminClient::new(&ctx.env, &other_token).mint(&ctx.vault_id, &5_000_000i128);
 
-    ctx.vault
-        .configure_bucket(&101u64, &5_000_000i128, &10_000_000i128, &false);
-    ctx.vault
-        .configure_bucket(&102u64, &5_000_000i128, &10_000_000i128, &false);
-    ctx.vault
-        .configure_bucket(&103u64, &5_000_000i128, &10_000_000i128, &false);
+    ctx.vault.configure_bucket(
+        &101u64,
+        &ctx.token_id,
+        &5_000_000i128,
+        &10_000_000i128,
+        &17_280u32,
+        &false,
+    );
+    ctx.vault.configure_bucket(
+        &102u64,
+        &ctx.token_id,
+        &5_000_000i128,
+        &10_000_000i128,
+        &17_280u32,
+        &false,
+    );
+    ctx.vault.configure_bucket(
+        &103u64,
+        &ctx.token_id,
+        &5_000_000i128,
+        &10_000_000i128,
+        &17_280u32,
+        &false,
+    );
     ctx.vault
         .allocate_unallocated_to_bucket(&101u64, &ctx.token_id, &5_000_000i128);
-    ctx.vault
-        .allocate_unallocated_to_bucket(&101u64, &other_token, &5_000_000i128);
     ctx.vault
         .allocate_unallocated_to_bucket(&102u64, &ctx.token_id, &5_000_000i128);
     ctx.vault
@@ -1187,9 +1227,24 @@ fn inv_p0_canonical_action_binding_and_cross_method_replay() {
             .compute_spend_payload_hash(&ctx.token_id, &recip1, &101u64, &1_000i128);
     let spend_sig = sign_payload_hybrid(&ctx, 101, 1, 1_500, spend_ph, true, true);
 
+    // A signature naming one token cannot move another, even from a bucket that holds the other.
+    ctx.vault.configure_bucket(
+        &104u64,
+        &other_token,
+        &5_000_000i128,
+        &10_000_000i128,
+        &17_280u32,
+        &false,
+    );
+    ctx.vault
+        .allocate_unallocated_to_bucket(&104u64, &other_token, &5_000_000i128);
+    let ph_104 = ctx
+        .vault
+        .compute_spend_payload_hash(&ctx.token_id, &recip1, &104u64, &1_000i128);
+    let sig_104 = sign_payload_hybrid(&ctx, 104, 1, 1_500, ph_104, true, true);
     assert_eq!(
         ctx.vault
-            .try_execute_spend(&other_token, &recip1, &101u64, &1_000i128, &spend_sig),
+            .try_execute_spend(&other_token, &recip1, &104u64, &1_000i128, &sig_104),
         Err(Ok(AegisError::ErrInvalidActionPayload))
     );
     assert_eq!(
@@ -1408,18 +1463,40 @@ fn inv_p0_per_bucket_balance_isolation_and_unsolicited_deposits() {
     // Unsolicited direct mint to vault (must NOT credit any bucket automatically!)
     TokenAdminClient::new(&ctx.env, &ctx.token_id).mint(&ctx.vault_id, &10_000_000i128);
 
-    ctx.vault
-        .configure_bucket(&101u64, &5_000_000i128, &10_000_000i128, &false);
-    ctx.vault
-        .configure_bucket(&102u64, &5_000_000i128, &10_000_000i128, &false);
-    ctx.vault
-        .configure_bucket(&103u64, &5_000_000i128, &10_000_000i128, &false);
+    ctx.vault.configure_bucket(
+        &101u64,
+        &ctx.token_id,
+        &5_000_000i128,
+        &10_000_000i128,
+        &17_280u32,
+        &false,
+    );
+    ctx.vault.configure_bucket(
+        &102u64,
+        &ctx.token_id,
+        &5_000_000i128,
+        &10_000_000i128,
+        &17_280u32,
+        &false,
+    );
+    ctx.vault.configure_bucket(
+        &103u64,
+        &ctx.token_id,
+        &5_000_000i128,
+        &10_000_000i128,
+        &17_280u32,
+        &false,
+    );
 
-    // Deposit ONLY into Bucket #101 (token_id and token_b)
+    // Deposit ONLY into Bucket #101
     ctx.vault
         .deposit_to_bucket(&101u64, &ctx.token_id, &depositor, &2_000_000i128);
-    ctx.vault
-        .deposit_to_bucket(&101u64, &token_b, &depositor, &1_000_000i128);
+    // A bucket holds one token; another one cannot share its limits.
+    assert_eq!(
+        ctx.vault
+            .try_deposit_to_bucket(&101u64, &token_b, &depositor, &1_000_000i128),
+        Err(Ok(AegisError::ErrTokenMismatch))
+    );
     assert_eq!(
         ctx.vault.get_bucket_balance(&101u64, &ctx.token_id),
         2_000_000i128
@@ -1523,7 +1600,7 @@ fn inv_p0_per_bucket_balance_isolation_and_unsolicited_deposits() {
         Err(Ok(AegisError::ErrChannelActive))
     );
 
-    // Bucket #101 cannot overspend token_b or spend > its own allocation
+    // Bucket #101 cannot spend another token
     let ph_101_b =
         ctx.vault
             .compute_spend_payload_hash(&token_b, &mux_rec, &101u64, &1_500_000i128);
@@ -1531,7 +1608,7 @@ fn inv_p0_per_bucket_balance_isolation_and_unsolicited_deposits() {
     assert_eq!(
         ctx.vault
             .try_execute_spend(&token_b, &mux_rec, &101u64, &1_500_000i128, &sig_101_b),
-        Err(Ok(AegisError::ErrInsufficientBucketBalance))
+        Err(Ok(AegisError::ErrTokenMismatch))
     );
 
     // Cannot over-allocate beyond unallocated surplus (10_000_000 available)
@@ -1550,8 +1627,14 @@ fn inv_p1_audit_probes_are_strictly_read_only() {
     let cctp_id = ctx.env.register(MockCctpMessenger, ());
     let recip = BytesN::from_array(&ctx.env, &[0xAAu8; 32]);
 
-    ctx.vault
-        .configure_bucket(&102u64, &400_000i128, &1_000_000i128, &false);
+    ctx.vault.configure_bucket(
+        &102u64,
+        &ctx.token_id,
+        &400_000i128,
+        &1_000_000i128,
+        &17_280u32,
+        &false,
+    );
     ctx.vault
         .allocate_unallocated_to_bucket(&102u64, &ctx.token_id, &5_000_000i128);
     ctx.vault.configure_cross_chain(
@@ -1773,8 +1856,14 @@ fn inv_p1_sliding_window_boundary_and_cross_action_limits() {
     let cctp_id = ctx.env.register(MockCctpMessenger, ());
     let recip = BytesN::from_array(&ctx.env, &[0xAAu8; 32]);
 
-    ctx.vault
-        .configure_bucket(&102u64, &700_000i128, &5_000_000i128, &false);
+    ctx.vault.configure_bucket(
+        &102u64,
+        &ctx.token_id,
+        &700_000i128,
+        &5_000_000i128,
+        &17_280u32,
+        &false,
+    );
     ctx.vault
         .allocate_unallocated_to_bucket(&102u64, &ctx.token_id, &5_000_000i128);
 
@@ -1907,10 +1996,22 @@ fn inv_p1_ttl_archival_and_fail_closed_storage() {
     let session = DemoSignerBundle::from_seed_byte(58);
     let spk = session.ed25519_pk(&ctx.env);
 
-    ctx.vault
-        .configure_bucket(&101u64, &1_000_000i128, &5_000_000i128, &false);
-    ctx.vault
-        .configure_bucket(&102u64, &1_000_000i128, &5_000_000i128, &false);
+    ctx.vault.configure_bucket(
+        &101u64,
+        &ctx.token_id,
+        &1_000_000i128,
+        &5_000_000i128,
+        &17_280u32,
+        &false,
+    );
+    ctx.vault.configure_bucket(
+        &102u64,
+        &ctx.token_id,
+        &1_000_000i128,
+        &5_000_000i128,
+        &17_280u32,
+        &false,
+    );
     ctx.vault
         .allocate_unallocated_to_bucket(&101u64, &ctx.token_id, &2_000_000i128);
     ctx.vault
@@ -2035,8 +2136,14 @@ fn inv_p1_ttl_archival_and_fail_closed_storage() {
     let factory_id = ctx.env.register(MockChannelFactory, ());
     let chan_wasm = ctx.env.upload(MockOneWayChannel);
     MockChannelFactoryClient::new(&ctx.env, &factory_id).set_wasm(&chan_wasm);
-    ctx.vault
-        .configure_bucket(&103u64, &500_000i128, &2_000_000i128, &false);
+    ctx.vault.configure_bucket(
+        &103u64,
+        &ctx.token_id,
+        &500_000i128,
+        &2_000_000i128,
+        &17_280u32,
+        &false,
+    );
     ctx.vault
         .allocate_unallocated_to_bucket(&103u64, &ctx.token_id, &800_000i128);
     ctx.vault.configure_channel_policy(
@@ -2224,11 +2331,11 @@ fn inv_p2_real_soroban_auth_without_mock_all_auths() {
             invoke: &MockAuthInvoke {
                 contract: &vault_id,
                 fn_name: "configure_bucket",
-                args: (&101u64, &100i128, &500i128, &false).into_val(&env),
+                args: (&101u64, &token_id, &100i128, &500i128, &17_280u32, &false).into_val(&env),
                 sub_invokes: &[],
             },
         }])
-        .try_configure_bucket(&101u64, &100i128, &500i128, &false)
+        .try_configure_bucket(&101u64, &token_id, &100i128, &500i128, &17_280u32, &false)
         .is_err());
 
     vault
@@ -2237,11 +2344,11 @@ fn inv_p2_real_soroban_auth_without_mock_all_auths() {
             invoke: &MockAuthInvoke {
                 contract: &vault_id,
                 fn_name: "configure_bucket",
-                args: (&101u64, &100i128, &500i128, &false).into_val(&env),
+                args: (&101u64, &token_id, &100i128, &500i128, &17_280u32, &false).into_val(&env),
                 sub_invokes: &[],
             },
         }])
-        .configure_bucket(&101u64, &100i128, &500i128, &false);
+        .configure_bucket(&101u64, &token_id, &100i128, &500i128, &17_280u32, &false);
 
     // Mint tokens to depositor with admin auth, then test deposit_to_bucket requires depositor auth!
     TokenAdminClient::new(&env, &token_id)
@@ -2303,7 +2410,7 @@ proptest! {
         let cctp_id = ctx.env.register(MockCctpMessenger, ());
         let recip = BytesN::from_array(&ctx.env, &[0xEEu8; 32]);
 
-        ctx.vault.configure_bucket(&102u64, &500_000i128, &5_000_000i128, &false);
+        ctx.vault.configure_bucket(&102u64, &ctx.token_id, &500_000i128, &5_000_000i128, &17_280u32, &false);
         ctx.vault.allocate_unallocated_to_bucket(&102u64, &ctx.token_id, &5_000_000i128);
 
         ctx.vault.configure_cross_chain(

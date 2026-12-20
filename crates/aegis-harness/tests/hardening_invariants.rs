@@ -44,16 +44,12 @@ fn spend_sig(
     )
 }
 
-/// Mints `amount` to the vault and allocates it to `mux_id`.
+/// Mints `amount` of the test token to the vault and allocates it to `mux_id`.
 fn fund(ctx: &Ctx<'_>, mux_id: u64, amount: i128) -> Address {
-    let token = ctx
-        .env
-        .register_stellar_asset_contract_v2(Address::generate(&ctx.env))
-        .address();
-    StellarAssetClient::new(&ctx.env, &token).mint(&ctx.vault_id, &amount);
+    StellarAssetClient::new(&ctx.env, &ctx.token).mint(&ctx.vault_id, &amount);
     ctx.vault
-        .allocate_unallocated_to_bucket(&mux_id, &token, &amount);
-    token
+        .allocate_unallocated_to_bucket(&mux_id, &ctx.token, &amount);
+    ctx.token.clone()
 }
 
 fn rotate(ctx: &Ctx<'_>, new: &DemoSignerBundle, alg: AlgId) -> u64 {
@@ -276,4 +272,134 @@ fn inv_rotation_needs_proof_that_the_new_key_signs() {
         Err(Ok(AegisError::ErrInvalidPayloadLen))
     );
     assert_eq!(rotate(&ctx, &next, AlgId::Ed25519), epoch + 2);
+}
+
+// 4. ------------------------------------------------------------------------------------------
+
+#[test]
+fn inv_bucket_cap_rolls_with_time_and_not_with_key_changes() {
+    let mut ctx = setup();
+    seal(&ctx);
+    ctx.env.mock_all_auths();
+    // 1,000 per payment, 2,000 in any `window` ledgers.
+    let configure = |ctx: &Ctx<'_>, window: u32| {
+        ctx.vault
+            .configure_bucket(&101u64, &ctx.token, &1_000i128, &2_000i128, &window, &false)
+    };
+    configure(&ctx, 100);
+    let token = fund(&ctx, 101, 10_000);
+    let to: MuxedAddress = Address::generate(&ctx.env).into();
+    let mut nonce = 0;
+    let mut pay = |ctx: &Ctx<'_>, amount: i128| {
+        nonce += 1;
+        let sig = spend_sig(ctx, &token, &to, 101, amount, nonce);
+        ctx.vault
+            .try_execute_spend(&token, &to, &101u64, &amount, &sig)
+    };
+    let at = |ctx: &Ctx<'_>, ledger: u32| ctx.env.ledger().with_mut(|l| l.sequence_number = ledger);
+    let over = Err(Ok(AegisError::ErrBucketCapExceeded));
+
+    assert!(pay(&ctx, 1_000).is_ok());
+    at(&ctx, 1_050);
+    assert!(pay(&ctx, 1_000).is_ok());
+    assert_eq!(pay(&ctx, 1), over);
+
+    // Neither a new signing key nor a re-configuration frees up room.
+    let next = DemoSignerBundle::from_seed_byte(99);
+    rotate(&ctx, &next, ALG);
+    ctx.quorum.mldsa65_sk = next.mldsa65_sk.clone();
+    assert_eq!(pay(&ctx, 1), over);
+    configure(&ctx, 150);
+    assert_eq!(pay(&ctx, 1), over);
+
+    // At 1,160 the first payment has left the window and the second has not.
+    at(&ctx, 1_160);
+    assert!(pay(&ctx, 1_000).is_ok());
+    assert_eq!(pay(&ctx, 1), over);
+    at(&ctx, 1_400);
+    assert!(pay(&ctx, 1_000).is_ok());
+    assert_eq!(ctx.vault.get_bucket(&101u64).window.total_in_window, 1_000);
+}
+
+#[test]
+fn inv_bucket_switches_token_only_when_empty() {
+    let ctx = setup();
+    ctx.env.mock_all_auths();
+    let other = ctx
+        .env
+        .register_stellar_asset_contract_v2(Address::generate(&ctx.env))
+        .address();
+    let switch = |window: u32| {
+        ctx.vault
+            .try_configure_bucket(&101u64, &other, &10i128, &20i128, &window, &false)
+    };
+    fund(&ctx, 101, 5);
+    assert_eq!(switch(100), Err(Ok(AegisError::ErrTokenMismatch)));
+
+    let to: MuxedAddress = Address::generate(&ctx.env).into();
+    let sig = spend_sig(&ctx, &ctx.token, &to, 101, 5, 1);
+    ctx.vault
+        .execute_spend(&ctx.token, &to, &101u64, &5i128, &sig);
+    assert_eq!(switch(0), Err(Ok(AegisError::ErrInvalidAmount)));
+    assert_eq!(switch(100), Ok(Ok(())));
+}
+
+// 5. ------------------------------------------------------------------------------------------
+
+#[test]
+fn inv_veto_covers_one_version_and_can_be_lifted() {
+    let ctx = setup();
+    let env = &ctx.env;
+    seal(&ctx);
+    env.mock_all_auths();
+    let wasm_hash = env.deployer().upload_contract_wasm(minimal_wasm(env));
+    let try_apply = |version: u64| {
+        env.as_contract(&ctx.beacon_id, || {
+            ctx.vault.try_apply_fleet_upgrade(&version, &wasm_hash)
+        })
+    };
+
+    ctx.vault.approve_fleet_upgrade(&2u64, &wasm_hash);
+    ctx.vault.veto_fleet_upgrade(&2u64);
+    assert!(ctx.vault.is_version_vetoed(&2u64));
+    assert_eq!(try_apply(2), Err(Ok(AegisError::ErrFleetVetoed)));
+
+    // Other versions are judged on their own.
+    assert_eq!(try_apply(3), Err(Ok(AegisError::ErrUpgradeNotApproved)));
+
+    ctx.vault.approve_fleet_upgrade(&2u64, &wasm_hash);
+    assert!(!ctx.vault.is_version_vetoed(&2u64));
+    assert_eq!(try_apply(2), Ok(Ok(())));
+}
+
+// 6. ------------------------------------------------------------------------------------------
+
+#[test]
+fn inv_quorum_can_book_a_clawback_loss() {
+    let ctx = setup();
+    let env = &ctx.env;
+    seal(&ctx);
+    env.mock_all_auths();
+    ctx.vault
+        .configure_bucket(&102u64, &ctx.token, &1_000i128, &5_000i128, &100u32, &false);
+    let token = fund(&ctx, 101, 1_000);
+    fund(&ctx, 102, 1_000);
+    let to: MuxedAddress = Address::generate(env).into();
+    let pay = |nonce| {
+        let sig = spend_sig(&ctx, &token, &to, 102, 10, nonce);
+        ctx.vault
+            .try_execute_spend(&token, &to, &102u64, &10i128, &sig)
+    };
+    let write_off = |amount: i128| ctx.vault.try_write_off_shortfall(&101u64, &token, &amount);
+
+    // With no loss there is nothing to write off.
+    assert_eq!(write_off(1), Err(Ok(AegisError::ErrInvalidAmount)));
+
+    StellarAssetClient::new(env, &token).clawback(&ctx.vault_id, &300i128);
+    // Payments stop until the loss is booked.
+    assert_eq!(pay(1), Err(Ok(AegisError::ErrInsufficientBucketBalance)));
+    assert_eq!(write_off(301), Err(Ok(AegisError::ErrInvalidAmount)));
+    assert_eq!(write_off(300), Ok(Ok(700)));
+    assert_eq!(ctx.vault.get_total_allocated(&token), 1_700);
+    assert_eq!(pay(1), Ok(Ok(())));
 }

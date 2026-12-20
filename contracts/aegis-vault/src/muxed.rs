@@ -6,6 +6,7 @@ use crate::state::{
     BucketCap, DataKey, HybridSignature, GOVERNANCE_MUX_ID, MAX_SIG_TTL_LEDGERS,
     NONCE_TTL_MIN_MARGIN,
 };
+use crate::window;
 
 pub const DOMAIN_TAG_ACTION_AUTH: &[u8] = b"AEGISPQ_V2_AUTH";
 pub const DOMAIN_TAG_CHECK_AUTH: &[u8] = b"AEGISPQ_V2_CHECK_AUTH";
@@ -246,47 +247,45 @@ pub fn validate_muxed_target(
     Ok(recipient.address())
 }
 
-/// Pure read-only check of bucket existence, quarantine, per-tx limit, and epoch cap.
+/// Loads a bucket that is configured for `token` and not frozen.
+pub fn load_open_bucket(env: &Env, mux_id: u64, token: &Address) -> Result<BucketCap, AegisError> {
+    let cap: BucketCap = env
+        .storage()
+        .persistent()
+        .get(&DataKey::Bucket(mux_id))
+        .ok_or(AegisError::ErrBucketNotConfigured)?;
+    if cap.quarantined {
+        return Err(AegisError::ErrBucketQuarantined);
+    }
+    if cap.token != *token {
+        return Err(AegisError::ErrTokenMismatch);
+    }
+    Ok(cap)
+}
+
+/// Pure read-only check of bucket token, quarantine, per-tx limit, and rolling cap.
 pub fn check_bucket_cap_read_only(
     env: &Env,
     mux_id: u64,
-    epoch: u64,
+    token: &Address,
     amount: i128,
 ) -> Result<BucketCap, AegisError> {
     if amount <= 0 {
         return Err(AegisError::ErrInvalidAmount);
     }
-
-    let key = DataKey::Bucket(mux_id);
-    let mut cap: BucketCap = env
-        .storage()
-        .persistent()
-        .get(&key)
-        .ok_or(AegisError::ErrBucketNotConfigured)?;
-
-    if cap.quarantined {
-        return Err(AegisError::ErrBucketQuarantined);
-    }
-
-    if cap.last_reset_epoch != epoch {
-        cap.spent_in_epoch = 0;
-        cap.last_reset_epoch = epoch;
-    }
+    let mut cap = load_open_bucket(env, mux_id, token)?;
 
     if amount > cap.max_per_tx {
         return Err(AegisError::ErrBucketCapExceeded);
     }
 
-    let new_spent = cap
-        .spent_in_epoch
-        .checked_add(amount)
-        .ok_or(AegisError::ErrBucketCapExceeded)?;
-
-    if new_spent > cap.epoch_cap {
-        return Err(AegisError::ErrBucketCapExceeded);
-    }
-
-    cap.spent_in_epoch = new_spent;
+    cap.window = window::spend(
+        env,
+        &cap.window,
+        cap.window.window_ledgers,
+        cap.window_cap,
+        amount,
+    )?;
     Ok(cap)
 }
 
@@ -294,10 +293,10 @@ pub fn check_bucket_cap_read_only(
 pub fn check_and_record_bucket_spend(
     env: &Env,
     mux_id: u64,
-    epoch: u64,
+    token: &Address,
     amount: i128,
 ) -> Result<(), AegisError> {
-    let updated = check_bucket_cap_read_only(env, mux_id, epoch, amount)?;
+    let updated = check_bucket_cap_read_only(env, mux_id, token, amount)?;
     set_persistent_extended(env, &DataKey::Bucket(mux_id), &updated);
     Ok(())
 }
@@ -325,6 +324,14 @@ pub fn credit_bucket_balance(
 ) -> Result<i128, AegisError> {
     if amount <= 0 {
         return Err(AegisError::ErrInvalidAmount);
+    }
+    let bucket: BucketCap = env
+        .storage()
+        .persistent()
+        .get(&DataKey::Bucket(mux_id))
+        .ok_or(AegisError::ErrBucketNotConfigured)?;
+    if bucket.token != *token {
+        return Err(AegisError::ErrTokenMismatch);
     }
     let vault_addr = env.current_contract_address();
     let actual_bal = token::Client::new(env, token).balance(&vault_addr);
@@ -389,6 +396,36 @@ pub fn debit_bucket_balance(
     );
     extend_persistent_ttl(env, &DataKey::Bucket(mux_id));
     Ok(new_bal)
+}
+
+/// Reduces a bucket's claim by part of the gap between what buckets claim and what the vault holds.
+pub fn write_off_bucket_shortfall(
+    env: &Env,
+    mux_id: u64,
+    token: &Address,
+    amount: i128,
+) -> Result<i128, AegisError> {
+    let actual = token::Client::new(env, token).balance(&env.current_contract_address());
+    let total_alloc = get_total_allocated_balance(env, token);
+    if amount <= 0 || amount > total_alloc.saturating_sub(actual) {
+        return Err(AegisError::ErrInvalidAmount);
+    }
+    let balance = get_bucket_balance(env, mux_id, token);
+    if balance < amount {
+        return Err(AegisError::ErrInsufficientBucketBalance);
+    }
+    let remaining = balance - amount;
+    set_persistent_extended(
+        env,
+        &DataKey::BucketBalance(mux_id, token.clone()),
+        &remaining,
+    );
+    set_persistent_extended(
+        env,
+        &DataKey::TotalAllocatedBalance(token.clone()),
+        &(total_alloc - amount),
+    );
+    Ok(remaining)
 }
 
 /// Confirms an external token outflow changed the vault's actual balance by `expected_out`

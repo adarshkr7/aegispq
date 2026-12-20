@@ -82,7 +82,6 @@ pub struct PolicyConfig {
     pub mode: MigrationMode,
     pub epoch: u64,
     pub fleet_beacon: Address,
-    pub pinned_wasm_hash: Option<BytesN<32>>,
     pub sunset_ts: u64,
     pub timelock_ledgers: u32,
     pub is_demo_fault_only: bool,
@@ -100,10 +99,12 @@ pub struct SignerSet {
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BucketCap {
+    /// The only token this bucket holds. Limits are in its units, so they always mean one thing.
+    pub token: Address,
     pub max_per_tx: i128,
-    pub epoch_cap: i128,
-    pub spent_in_epoch: i128,
-    pub last_reset_epoch: u64,
+    /// Most that may leave within any `window.window_ledgers` consecutive ledgers.
+    pub window_cap: i128,
+    pub window: SlidingWindowState,
     pub quarantined: bool,
     pub require_muxed_recipient: bool,
 }

@@ -9,6 +9,7 @@ pub mod muxed;
 pub mod oracle_guard;
 pub mod session;
 pub mod state;
+pub mod window;
 
 use soroban_sdk::{
     auth::{Context, CustomAccountInterface},
@@ -20,9 +21,8 @@ use soroban_sdk::{
 
 use crate::adapters::{validate_pq_pubkey, verify_hybrid_auth_core, verify_mldsa_leg};
 use crate::bridge::{
-    audit_cross_chain_attempt_inner, build_cctp_hook_data, compute_window_bucket_width,
-    evaluate_sliding_window, execute_cross_chain_bridge_inner, receive_cctp_inbound_inner,
-    sync_cross_chain_policy_inner,
+    audit_cross_chain_attempt_inner, build_cctp_hook_data, evaluate_sliding_window,
+    execute_cross_chain_bridge_inner, receive_cctp_inbound_inner, sync_cross_chain_policy_inner,
 };
 use crate::channel_guard::{
     configure_channel_policy_inner, ensure_fleet_and_bucket_active, finish_channel_refund_inner,
@@ -31,16 +31,17 @@ use crate::channel_guard::{
 };
 use crate::error::AegisError;
 use crate::events::{
-    emit_auth_deny, emit_bucket_dep, emit_bucket_lock, emit_fleet_tick, emit_gov_sealed,
-    emit_key_enrolled, emit_mode_adv, emit_oracle_chk, emit_spend_ok,
+    emit_auth_deny, emit_bucket_dep, emit_bucket_lock, emit_bucket_loss, emit_fleet_tick,
+    emit_gov_sealed, emit_key_enrolled, emit_mode_adv, emit_oracle_chk, emit_spend_ok,
 };
 use crate::muxed::{
     check_and_record_bucket_spend, check_bucket_cap_read_only, compute_bridge_payload_hash,
     compute_channel_open_payload_hash, compute_channel_topup_payload_hash,
     compute_domain_digest_v2, compute_key_possession_digest, compute_policy_sync_payload_hash,
     compute_spend_payload_hash, credit_bucket_balance, debit_bucket_balance, get_bucket_balance,
-    get_total_allocated_balance, mark_nonce_used, validate_muxed_target, validate_sig_window,
-    verify_vault_outflow_delta, DOMAIN_TAG_ACTION_AUTH, DOMAIN_TAG_CHECK_AUTH,
+    get_total_allocated_balance, load_open_bucket, mark_nonce_used, validate_muxed_target,
+    validate_sig_window, verify_vault_outflow_delta, write_off_bucket_shortfall,
+    DOMAIN_TAG_ACTION_AUTH, DOMAIN_TAG_CHECK_AUTH,
 };
 use crate::oracle_guard::{check_oracle_guard_if_configured, validate_oracle_policy_config};
 use crate::session::{enroll_session_key_inner, revoke_session_key_inner};
@@ -48,8 +49,7 @@ use crate::state::{
     extend_instance_ttl, extend_persistent_ttl, set_persistent_extended, AgentSessionKey, AlgId,
     BridgeRail, BucketCap, ChannelFundingPolicy, ChannelRecord, CrossChainPolicy, DataKey,
     HybridSignature, MigrationMode, OracleGuardPolicy, PauseOverride, PolicyConfig, SignerSet,
-    SlidingWindowState, UpgradeConsent, WindowBucketEntry, GOVERNANCE_MUX_ID,
-    MAX_PAUSE_OVERRIDE_LEDGERS,
+    SlidingWindowState, UpgradeConsent, GOVERNANCE_MUX_ID, MAX_PAUSE_OVERRIDE_LEDGERS,
 };
 
 #[contract]
@@ -81,7 +81,6 @@ impl AegisVault {
             mode: MigrationMode::HybridInit,
             epoch: 1,
             fleet_beacon,
-            pinned_wasm_hash: None,
             sunset_ts,
             timelock_ledgers,
             is_demo_fault_only,
@@ -208,34 +207,46 @@ impl AegisVault {
         Ok(config.admin == env.current_contract_address())
     }
 
+    /// Creates a bucket for one token, or changes its limits. `window_cap` is the most that may
+    /// leave in any `window_ledgers` consecutive ledgers. Spend already in the window still counts
+    /// after a change, and only an empty bucket can switch to another token.
     pub fn configure_bucket(
         env: Env,
         mux_id: u64,
+        token: Address,
         max_per_tx: i128,
-        epoch_cap: i128,
+        window_cap: i128,
+        window_ledgers: u32,
         require_muxed_recipient: bool,
     ) -> Result<(), AegisError> {
         let config = Self::load_policy(&env)?;
         config.admin.require_auth();
 
-        if max_per_tx <= 0 || epoch_cap < max_per_tx {
+        if max_per_tx <= 0 || window_cap < max_per_tx || window_ledgers == 0 {
             return Err(AegisError::ErrInvalidAmount);
         }
 
         let key = DataKey::Bucket(mux_id);
         let cap = match env.storage().persistent().get::<_, BucketCap>(&key) {
             Some(mut prev) => {
-                // Preserve spent_in_epoch and quarantined flags across limit updates.
+                if prev.token == token {
+                    prev.window = window::roll(&env, &prev.window, window_ledgers)?;
+                } else if get_bucket_balance(&env, mux_id, &prev.token) == 0 {
+                    prev.token = token;
+                    prev.window = window::empty(&env, window_ledgers);
+                } else {
+                    return Err(AegisError::ErrTokenMismatch);
+                }
                 prev.max_per_tx = max_per_tx;
-                prev.epoch_cap = epoch_cap;
+                prev.window_cap = window_cap;
                 prev.require_muxed_recipient = require_muxed_recipient;
                 prev
             }
             None => BucketCap {
+                token,
                 max_per_tx,
-                epoch_cap,
-                spent_in_epoch: 0,
-                last_reset_epoch: config.epoch,
+                window_cap,
+                window: window::empty(&env, window_ledgers),
                 quarantined: false,
                 require_muxed_recipient,
             },
@@ -320,14 +331,7 @@ impl AegisVault {
             return Err(AegisError::ErrInvalidAmount);
         }
 
-        let bucket: BucketCap = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Bucket(mux_id))
-            .ok_or(AegisError::ErrBucketNotConfigured)?;
-        if bucket.quarantined {
-            return Err(AegisError::ErrBucketQuarantined);
-        }
+        load_open_bucket(&env, mux_id, &token)?;
 
         let vault_addr = env.current_contract_address();
         let tc = token::Client::new(&env, &token);
@@ -360,18 +364,27 @@ impl AegisVault {
         if config.is_demo_fault_only {
             return Err(AegisError::ErrInvalidOracleConfig);
         }
-        let bucket: BucketCap = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Bucket(mux_id))
-            .ok_or(AegisError::ErrBucketNotConfigured)?;
-        if bucket.quarantined {
-            return Err(AegisError::ErrBucketQuarantined);
-        }
+        load_open_bucket(&env, mux_id, &token)?;
 
         let new_bal = credit_bucket_balance(&env, mux_id, &token, amount)?;
         extend_persistent_ttl(&env, &DataKey::Bucket(mux_id));
         emit_bucket_dep(&env, mux_id, token, amount);
+        Ok(new_bal)
+    }
+
+    /// Books a loss after an issuer clawback, when buckets claim more than the vault holds.
+    /// Until it is booked every payment in that token fails, so the quorum decides which bucket
+    /// bears it. Cannot remove more than the shortfall.
+    pub fn write_off_shortfall(
+        env: Env,
+        mux_id: u64,
+        token: Address,
+        amount: i128,
+    ) -> Result<i128, AegisError> {
+        let config = Self::load_policy(&env)?;
+        config.admin.require_auth();
+        let new_bal = write_off_bucket_shortfall(&env, mux_id, &token, amount)?;
+        emit_bucket_loss(&env, mux_id, token, amount);
         Ok(new_bal)
     }
 
@@ -418,7 +431,7 @@ impl AegisVault {
         let recipient_addr =
             validate_muxed_target(&recipient, mux_id, bucket.require_muxed_recipient)?;
 
-        check_bucket_cap_read_only(&env, mux_id, config.epoch, amount)?;
+        check_bucket_cap_read_only(&env, mux_id, &token, amount)?;
         if get_bucket_balance(&env, mux_id, &token) < amount {
             return Err(AegisError::ErrInsufficientBucketBalance);
         }
@@ -456,7 +469,7 @@ impl AegisVault {
         verify_hybrid_auth_core(&env, &config, &signers, &digest, &sig)?;
 
         mark_nonce_used(&env, &digest, rem_ttl);
-        check_and_record_bucket_spend(&env, mux_id, config.epoch, amount)?;
+        check_and_record_bucket_spend(&env, mux_id, &token, amount)?;
         if let Some(ref cc_policy) = cc_opt {
             let _ = evaluate_sliding_window(&env, mux_id, cc_policy, amount, true)?;
         }
@@ -495,7 +508,7 @@ impl AegisVault {
                 .get(&DataKey::Bucket(mux_id))
                 .ok_or(AegisError::ErrBucketNotConfigured)?;
             let _ = validate_muxed_target(&recipient, mux_id, bucket.require_muxed_recipient)?;
-            check_bucket_cap_read_only(&env, mux_id, config.epoch, amount)?;
+            check_bucket_cap_read_only(&env, mux_id, &token, amount)?;
             let _ = validate_sig_window(&env, &sig)?;
             let expected_payload_hash =
                 compute_spend_payload_hash(&env, &token, &recipient, mux_id, amount);
@@ -531,18 +544,16 @@ impl AegisVault {
         }
     }
 
-    pub fn veto_fleet_upgrade(
-        env: Env,
-        proposed_version: u64,
-        pin_wasm_hash: BytesN<32>,
-    ) -> Result<(), AegisError> {
-        let mut config = Self::load_policy(&env)?;
+    /// Refuses one fleet version and withdraws any consent to it. `approve_fleet_upgrade` for the
+    /// same version lifts the veto; other versions are unaffected.
+    pub fn veto_fleet_upgrade(env: Env, proposed_version: u64) -> Result<(), AegisError> {
+        let config = Self::load_policy(&env)?;
         config.admin.require_auth();
 
-        config.pinned_wasm_hash = Some(pin_wasm_hash);
-        env.storage().instance().set(&DataKey::Policy, &config);
-        extend_instance_ttl(&env);
         set_persistent_extended(&env, &DataKey::VetoedVersion(proposed_version), &true);
+        env.storage()
+            .persistent()
+            .remove(&DataKey::ApprovedUpgrade(proposed_version));
 
         emit_fleet_tick(
             &env,
@@ -563,6 +574,9 @@ impl AegisVault {
     ) -> Result<(), AegisError> {
         let config = Self::load_policy(&env)?;
         config.admin.require_auth();
+        env.storage()
+            .persistent()
+            .remove(&DataKey::VetoedVersion(proposed_version));
         set_persistent_extended(
             &env,
             &DataKey::ApprovedUpgrade(proposed_version),
@@ -590,12 +604,11 @@ impl AegisVault {
 
         // When invoked by FleetBeacon::dispatch_vault_upgrades, FleetBeacon has already verified
         // registration, pause, timelock, and beacon-side veto/pinning; avoid calling back into
-        // FleetBeacon (cross-contract reentrancy is forbidden by Soroban) while enforcing local vetoes/pins.
+        // FleetBeacon (cross-contract reentrancy is forbidden by Soroban) while enforcing local vetoes.
         if env
             .storage()
             .persistent()
             .has(&DataKey::VetoedVersion(proposed_version))
-            || config.pinned_wasm_hash.is_some()
         {
             return Err(AegisError::ErrFleetVetoed);
         }
@@ -634,9 +647,6 @@ impl AegisVault {
         config.admin.require_auth();
         if config.mode >= MigrationMode::HybridEnforced {
             return Err(AegisError::ErrModeLocked);
-        }
-        if config.pinned_wasm_hash.is_some() {
-            return Err(AegisError::ErrFleetVetoed);
         }
 
         let vs: BeaconVaultState = FleetBeaconViewClient::new(&env, &config.fleet_beacon)
@@ -1081,13 +1091,7 @@ impl AegisVault {
 
         let win_key = DataKey::SlidingWindow(mux_id);
         if !env.storage().persistent().has(&win_key) {
-            let init_win = SlidingWindowState {
-                window_ledgers: policy.window_ledgers,
-                bucket_width: compute_window_bucket_width(policy.window_ledgers),
-                buckets: Vec::<WindowBucketEntry>::new(&env),
-                total_in_window: 0,
-            };
-            set_persistent_extended(&env, &win_key, &init_win);
+            set_persistent_extended(&env, &win_key, &window::empty(&env, policy.window_ledgers));
         } else {
             extend_persistent_ttl(&env, &win_key);
         }

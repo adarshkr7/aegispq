@@ -2,7 +2,7 @@
 #![allow(dead_code)] // each test binary uses a different subset
 
 use soroban_sdk::{
-    testutils::{Address as _, EnvTestConfig, Ledger as _, MockAuth, MockAuthInvoke},
+    testutils::{Address as _, EnvTestConfig, IssuerFlags, Ledger as _, MockAuth, MockAuthInvoke},
     xdr::{
         Hash, HashIdPreimage, HashIdPreimageSorobanAuthorization, InvokeContractArgs, Limits,
         ScSymbol, ScVal, SorobanAddressCredentials, SorobanAuthorizationEntry,
@@ -27,6 +27,8 @@ pub struct Ctx<'a> {
     pub vault: AegisVaultClient<'a>,
     pub beacon_id: Address,
     pub beacon: FleetBeaconClient<'a>,
+    /// The token of bucket 101. Its issuer can claw balances back.
+    pub token: Address,
 }
 
 pub fn setup<'a>() -> Ctx<'a> {
@@ -56,7 +58,11 @@ pub fn setup<'a>() -> Ctx<'a> {
         &5u32,
         &false,
     );
-    vault.configure_bucket(&101u64, &1_000i128, &5_000i128, &false);
+    let sac = env.register_stellar_asset_contract_v2(Address::generate(&env));
+    sac.issuer().set_flag(IssuerFlags::RevocableFlag);
+    sac.issuer().set_flag(IssuerFlags::ClawbackEnabledFlag);
+    let token = sac.address();
+    vault.configure_bucket(&101u64, &token, &1_000i128, &5_000i128, &17_280u32, &false);
     env.set_auths(&[]);
 
     Ctx {
@@ -67,6 +73,7 @@ pub fn setup<'a>() -> Ctx<'a> {
         vault,
         beacon_id,
         beacon,
+        token,
     }
 }
 

@@ -251,7 +251,7 @@ pub fn open_inference_channel_inner(
         return Err(AegisError::ErrBucketCapExceeded);
     }
 
-    check_bucket_cap_read_only(env, BUCKET_INFERENCE_ID, config.epoch, initial_deposit)?;
+    check_bucket_cap_read_only(env, BUCKET_INFERENCE_ID, &policy.token, initial_deposit)?;
     if get_bucket_balance(env, BUCKET_INFERENCE_ID, &policy.token) < initial_deposit {
         return Err(AegisError::ErrInsufficientBucketBalance);
     }
@@ -289,7 +289,7 @@ pub fn open_inference_channel_inner(
     verify_hybrid_auth_core(env, config, signers, &digest, sig)?;
 
     mark_nonce_used(env, &digest, rem_ttl);
-    check_and_record_bucket_spend(env, BUCKET_INFERENCE_ID, config.epoch, initial_deposit)?;
+    check_and_record_bucket_spend(env, BUCKET_INFERENCE_ID, &policy.token, initial_deposit)?;
     debit_bucket_balance(env, BUCKET_INFERENCE_ID, &policy.token, initial_deposit)?;
 
     let vault_addr = env.current_contract_address();
@@ -444,7 +444,7 @@ pub fn top_up_inference_channel_inner(
         return Err(AegisError::ErrBucketCapExceeded);
     }
 
-    check_bucket_cap_read_only(env, BUCKET_INFERENCE_ID, config.epoch, additional_amount)?;
+    check_bucket_cap_read_only(env, BUCKET_INFERENCE_ID, &policy.token, additional_amount)?;
     if get_bucket_balance(env, BUCKET_INFERENCE_ID, &policy.token) < additional_amount {
         return Err(AegisError::ErrInsufficientBucketBalance);
     }
@@ -478,7 +478,7 @@ pub fn top_up_inference_channel_inner(
     verify_hybrid_auth_core(env, config, signers, &digest, sig)?;
 
     mark_nonce_used(env, &digest, rem_ttl);
-    check_and_record_bucket_spend(env, BUCKET_INFERENCE_ID, config.epoch, additional_amount)?;
+    check_and_record_bucket_spend(env, BUCKET_INFERENCE_ID, &policy.token, additional_amount)?;
     debit_bucket_balance(env, BUCKET_INFERENCE_ID, &policy.token, additional_amount)?;
 
     let vault_addr = env.current_contract_address();

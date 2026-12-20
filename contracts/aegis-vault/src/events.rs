@@ -108,6 +108,14 @@ pub struct BucketDepEvent {
     pub amount: i128,
 }
 
+/// The quorum booked a clawback loss against a bucket.
+#[contractevent(topics = ["v1", "bucket_loss"])]
+pub struct BucketLossEvent {
+    pub mux_id: u64,
+    pub token: soroban_sdk::Address,
+    pub amount: i128,
+}
+
 #[contractevent(topics = ["v1", "oracle_chk"])]
 pub struct OracleChkEvent {
     pub passed: bool,
@@ -253,6 +261,15 @@ pub fn emit_lz_sync(env: &Env, dst_eid: u32, policy_hash: BytesN<32>) {
 
 pub fn emit_bucket_dep(env: &Env, mux_id: u64, token: soroban_sdk::Address, amount: i128) {
     BucketDepEvent {
+        mux_id,
+        token,
+        amount,
+    }
+    .publish(env);
+}
+
+pub fn emit_bucket_loss(env: &Env, mux_id: u64, token: soroban_sdk::Address, amount: i128) {
+    BucketLossEvent {
         mux_id,
         token,
         amount,

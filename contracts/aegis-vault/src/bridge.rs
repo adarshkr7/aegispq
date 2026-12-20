@@ -1,6 +1,4 @@
-use soroban_sdk::{
-    contractclient, symbol_short, token, xdr::ToXdr, Address, Bytes, BytesN, Env, Vec,
-};
+use soroban_sdk::{contractclient, symbol_short, token, xdr::ToXdr, Address, Bytes, BytesN, Env};
 
 use crate::adapters::verify_hybrid_auth_core;
 use crate::channel_guard::ensure_fleet_and_bucket_active_read_only;
@@ -19,8 +17,8 @@ use crate::session::verify_auth_with_threshold_read_only;
 use crate::state::{
     extend_persistent_ttl, set_persistent_extended, BridgeRail, CrossChainPolicy, DataKey,
     HybridSignature, OracleGuardPolicy, PolicyConfig, SignerSet, SlidingWindowState,
-    WindowBucketEntry, MAX_SLIDING_WINDOW_BUCKETS,
 };
+use crate::window;
 
 pub const BUCKET_CROSS_CHAIN_ID: u64 = 102;
 pub const STELLAR_CCTP_DOMAIN: u32 = 27;
@@ -55,12 +53,6 @@ pub trait LayerZeroEndpoint {
     fn send_policy_sync(env: &Env, sender: Address, dst_eid: u32, payload: Bytes, options: Bytes);
 }
 
-pub fn compute_window_bucket_width(window_ledgers: u32) -> u32 {
-    let max_span = MAX_SLIDING_WINDOW_BUCKETS.saturating_sub(1).max(1) as u64;
-    let w = (window_ledgers as u64).saturating_add(max_span - 1) / max_span;
-    (w.max(1)) as u32
-}
-
 /// Evaluates or updates a true bounded sliding window of ledger buckets.
 /// Fails closed if `SlidingWindow(mux_id)` is missing/archived.
 pub fn evaluate_sliding_window(
@@ -88,96 +80,11 @@ pub fn evaluate_sliding_window(
         .get(&key)
         .ok_or(AegisError::ErrBucketNotConfigured)?;
 
-    let now_ledger = env.ledger().sequence();
-    let target_w = policy.window_ledgers;
-    let target_width = compute_window_bucket_width(target_w);
-
-    // Re-bucket conservatively if window configuration changed without resetting prior spend.
-    let mut active_buckets: Vec<WindowBucketEntry> = Vec::new(env);
-    let mut total: i128 = 0;
-
-    for entry in prev.buckets.iter() {
-        let max_ledger_in_entry = (entry.bucket_idx as u64)
-            .saturating_add(1)
-            .saturating_mul(prev.bucket_width as u64);
-        let cutoff = if (now_ledger as u64) >= (target_w as u64) {
-            (now_ledger as u64)
-                .saturating_sub(target_w as u64)
-                .saturating_add(1)
-        } else {
-            0
-        };
-        if max_ledger_in_entry <= cutoff {
-            continue;
-        }
-        let mapped_idx = if prev.bucket_width == target_width {
-            entry.bucket_idx
-        } else {
-            let repr_ledger = max_ledger_in_entry.saturating_sub(1);
-            (repr_ledger / (target_width as u64)) as u32
-        };
-        total = total
-            .checked_add(entry.amount)
-            .ok_or(AegisError::ErrBucketCapExceeded)?;
-        merge_bucket_entry(env, &mut active_buckets, mapped_idx, entry.amount)?;
-    }
-
-    let next_total = total
-        .checked_add(amount)
-        .ok_or(AegisError::ErrBucketCapExceeded)?;
-    if next_total > policy.window_cap {
-        return Err(AegisError::ErrBucketCapExceeded);
-    }
-
-    let cur_idx = now_ledger / target_width;
-    merge_bucket_entry(env, &mut active_buckets, cur_idx, amount)?;
-
-    let next_state = SlidingWindowState {
-        window_ledgers: target_w,
-        bucket_width: target_width,
-        buckets: active_buckets,
-        total_in_window: next_total,
-    };
-
+    let next = window::spend(env, &prev, policy.window_ledgers, policy.window_cap, amount)?;
     if commit {
-        set_persistent_extended(env, &key, &next_state);
+        set_persistent_extended(env, &key, &next);
     }
-    Ok(next_state)
-}
-
-fn merge_bucket_entry(
-    _env: &Env,
-    buckets: &mut Vec<WindowBucketEntry>,
-    idx: u32,
-    amount: i128,
-) -> Result<(), AegisError> {
-    for i in 0..buckets.len() {
-        let mut cur = buckets.get(i).ok_or(AegisError::ErrBucketCapExceeded)?;
-        if cur.bucket_idx == idx {
-            cur.amount = cur
-                .amount
-                .checked_add(amount)
-                .ok_or(AegisError::ErrBucketCapExceeded)?;
-            buckets.set(i, cur);
-            return Ok(());
-        }
-    }
-    if buckets.len() >= MAX_SLIDING_WINDOW_BUCKETS {
-        // Defensive fallback: coalesce oldest bucket forward rather than dropping spend.
-        let oldest = buckets.get(0).ok_or(AegisError::ErrBucketCapExceeded)?;
-        let mut second = buckets.get(1).ok_or(AegisError::ErrBucketCapExceeded)?;
-        second.amount = second
-            .amount
-            .checked_add(oldest.amount)
-            .ok_or(AegisError::ErrBucketCapExceeded)?;
-        buckets.set(1, second);
-        buckets.remove(0);
-    }
-    buckets.push_back(WindowBucketEntry {
-        bucket_idx: idx,
-        amount,
-    });
-    Ok(())
+    Ok(next)
 }
 
 pub fn build_cctp_hook_data(
@@ -286,7 +193,7 @@ pub fn evaluate_cross_chain_read_only(
         return Err(AegisError::ErrRecipientDenied);
     }
 
-    check_bucket_cap_read_only(env, mux_id, config.epoch, amount)?;
+    check_bucket_cap_read_only(env, mux_id, burn_token, amount)?;
     if get_bucket_balance(env, mux_id, burn_token) < amount {
         return Err(AegisError::ErrInsufficientBucketBalance);
     }
@@ -388,7 +295,7 @@ pub fn execute_cross_chain_bridge_inner(
     )?;
 
     mark_nonce_used(env, &check.digest, check.rem_ttl);
-    check_and_record_bucket_spend(env, mux_id, config.epoch, amount)?;
+    check_and_record_bucket_spend(env, mux_id, &burn_token, amount)?;
     let _ = evaluate_sliding_window(env, mux_id, &check.cc_policy, amount, true)?;
     debit_bucket_balance(env, mux_id, &burn_token, amount)?;
     extend_persistent_ttl(env, &DataKey::Bucket(mux_id));

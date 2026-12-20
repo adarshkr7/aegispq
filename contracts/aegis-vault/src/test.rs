@@ -166,7 +166,7 @@ fn test_vault_spend_and_cap_enforcement() {
         &false,
     );
     client.advance_mode(&MigrationMode::HybridEnforced);
-    client.configure_bucket(&101u64, &600i128, &1_000i128, &false);
+    client.configure_bucket(&101u64, &token_id, &600i128, &1_000i128, &17_280u32, &false);
 
     let mux_rec: MuxedAddress = recipient_addr.clone().into();
     let valid_until = 200u32;

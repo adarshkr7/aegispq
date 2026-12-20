@@ -8,9 +8,9 @@ Each item is ticked only once a test covers it.
 - [x] 3. A new signing key must prove it can sign before it replaces the old one
 
 ## Fix next
-- [ ] 4. Spending caps roll over time, and each bucket holds one token
-- [ ] 5. A veto blocks one version, and a later approval can lift it
-- [ ] 6. The quorum can write off a clawback shortfall
+- [x] 4. Spending caps roll over time, and each bucket holds one token
+- [x] 5. A veto blocks one version, and a later approval can lift it
+- [x] 6. The quorum can write off a clawback shortfall
 - [ ] 7. Payments to muxed addresses carry the recipient's own ID
 - [ ] 8. One refusing vault does not fail a fleet dispatch, and versions are only recorded when code changes
 - [ ] 9. The price guard checks an absolute price band

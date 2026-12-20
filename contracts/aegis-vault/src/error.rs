@@ -14,7 +14,7 @@ pub enum AegisError {
     ErrTimelockActive = 5,
     /// Target CAP-84 muxed bucket is quarantined.
     ErrBucketQuarantined = 6,
-    /// Per-tx or epoch cap exceeded for target muxed bucket.
+    /// Per-transaction or rolling-window cap exceeded for target muxed bucket.
     ErrBucketCapExceeded = 7,
     /// Nonce already consumed or signature bound to stale epoch.
     ErrReplayOrStaleEpoch = 8,
@@ -72,4 +72,6 @@ pub enum AegisError {
     ErrUpgradeNotApproved = 34,
     /// Vault code is delegated to a CAP-85 shared executable, which a classical key could swap.
     ErrSharedExecutableBound = 35,
+    /// The bucket is configured for a different token.
+    ErrTokenMismatch = 36,
 }

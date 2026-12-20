@@ -152,7 +152,14 @@ pub fn measure_mldsa_benchmarks() -> Vec<AlgorithmBenchmark> {
         let (_admin, _beacon_id, vault, vault_id) =
             setup_vault_and_beacon(&env, &bundle, alg, false);
         vault.advance_mode(&MigrationMode::HybridEnforced);
-        vault.configure_bucket(&101u64, &1_000_000i128, &5_000_000i128, &false);
+        vault.configure_bucket(
+            &101u64,
+            &token_id,
+            &1_000_000i128,
+            &5_000_000i128,
+            &17_280u32,
+            &false,
+        );
         token_admin_client.mint(&vault_id, &10_000_000i128);
         vault.allocate_unallocated_to_bucket(&101u64, &token_id, &10_000_000i128);
 
@@ -208,7 +215,14 @@ pub fn run_offline_verification_suite() -> OfflineReport {
         let (_admin, _beacon_id, vault, vault_id) =
             setup_vault_and_beacon(&env, &bundle, AlgId::MlDsa65, false);
         vault.advance_mode(&MigrationMode::HybridEnforced);
-        vault.configure_bucket(&101u64, &1_000_000i128, &5_000_000i128, &false);
+        vault.configure_bucket(
+            &101u64,
+            &token_id,
+            &1_000_000i128,
+            &5_000_000i128,
+            &17_280u32,
+            &false,
+        );
         TokenAdminClient::new(&env, &token_id).mint(&vault_id, &5_000_000i128);
         vault.allocate_unallocated_to_bucket(&101u64, &token_id, &5_000_000i128);
 
@@ -259,8 +273,22 @@ pub fn run_offline_verification_suite() -> OfflineReport {
         TokenAdminClient::new(&env, &token_id).mint(&vault_id, &10_000i128);
 
         vault.advance_mode(&MigrationMode::HybridEnforced);
-        vault.configure_bucket(&101u64, &5_000i128, &10_000i128, &false);
-        vault.configure_bucket(&102u64, &5_000i128, &10_000i128, &false);
+        vault.configure_bucket(
+            &101u64,
+            &token_id,
+            &5_000i128,
+            &10_000i128,
+            &17_280u32,
+            &false,
+        );
+        vault.configure_bucket(
+            &102u64,
+            &token_id,
+            &5_000i128,
+            &10_000i128,
+            &17_280u32,
+            &false,
+        );
         vault.allocate_unallocated_to_bucket(&101u64, &token_id, &5_000i128);
         vault.allocate_unallocated_to_bucket(&102u64, &token_id, &5_000i128);
 
@@ -334,7 +362,7 @@ pub fn run_offline_verification_suite() -> OfflineReport {
         let (_admin, _beacon_id, vault, vault_id) =
             setup_vault_and_beacon(&env, &bundle, AlgId::MlDsa65, false);
         vault.advance_mode(&MigrationMode::HybridEnforced);
-        vault.configure_bucket(&101u64, &1000i128, &5000i128, &false);
+        vault.configure_bucket(&101u64, &token_id, &1000i128, &5000i128, &17_280u32, &false);
         TokenAdminClient::new(&env, &token_id).mint(&vault_id, &5_000i128);
         vault.allocate_unallocated_to_bucket(&101u64, &token_id, &5_000i128);
 
@@ -435,7 +463,14 @@ pub fn run_offline_verification_suite() -> OfflineReport {
             setup_vault_and_beacon(&env, &bundle, AlgId::MlDsa44, false);
         TokenAdminClient::new(&env, &token_id).mint(&vault_id, &2_000_000i128);
         vault.advance_mode(&MigrationMode::HybridEnforced);
-        vault.configure_bucket(&103u64, &1_000_000i128, &5_000_000i128, &false);
+        vault.configure_bucket(
+            &103u64,
+            &token_id,
+            &1_000_000i128,
+            &5_000_000i128,
+            &17_280u32,
+            &false,
+        );
         vault.allocate_unallocated_to_bucket(&103u64, &token_id, &2_000_000i128);
 
         let chan_wasm = env.upload(MockOneWayChannel);
@@ -534,7 +569,14 @@ pub fn run_offline_verification_suite() -> OfflineReport {
             setup_vault_and_beacon(&env, &bundle, AlgId::MlDsa44, false);
         TokenAdminClient::new(&env, &token_id).mint(&vault_id, &5_000_000i128);
         vault.advance_mode(&MigrationMode::HybridEnforced);
-        vault.configure_bucket(&102u64, &1_000_000i128, &5_000_000i128, &false);
+        vault.configure_bucket(
+            &102u64,
+            &token_id,
+            &1_000_000i128,
+            &5_000_000i128,
+            &17_280u32,
+            &false,
+        );
         vault.allocate_unallocated_to_bucket(&102u64, &token_id, &5_000_000i128);
 
         let cctp_id = env.register(MockCctpMessenger, ());
@@ -806,7 +848,14 @@ mod tests {
         let (_admin, _beacon_id, vault, vault_id) =
             setup_vault_and_beacon(&env, &bundle, AlgId::MlDsa65, false);
         vault.advance_mode(&MigrationMode::HybridEnforced);
-        vault.configure_bucket(&101u64, &1_000i128, &5_000i128, &false);
+        vault.configure_bucket(
+            &101u64,
+            &Address::generate(&env),
+            &1_000i128,
+            &5_000i128,
+            &17_280u32,
+            &false,
+        );
 
         let raw_payload = BytesN::from_array(&env, &[0x55u8; 32]);
         let expected_digest = vault.compute_check_auth_digest(
@@ -966,8 +1015,12 @@ mod tests {
         TokenAdminClient::new(&env, &token_id).mint(&vault_id, &5_000i128);
 
         vault.advance_mode(&MigrationMode::HybridEnforced);
-        vault.configure_bucket(&101u64, &1_000i128, &2_000i128, &false);
-        vault.configure_bucket(&102u64, &1_000i128, &2_000i128, &false);
+        vault.configure_bucket(
+            &101u64, &token_id, &1_000i128, &2_000i128, &17_280u32, &false,
+        );
+        vault.configure_bucket(
+            &102u64, &token_id, &1_000i128, &2_000i128, &17_280u32, &false,
+        );
         vault.allocate_unallocated_to_bucket(&101u64, &token_id, &2_500i128);
         vault.allocate_unallocated_to_bucket(&102u64, &token_id, &2_500i128);
 
@@ -1043,7 +1096,7 @@ mod tests {
             } else {
                 2u64
             };
-            vault.configure_bucket(&mux_id, &2_000i128, &10_000i128, &false);
+            vault.configure_bucket(&mux_id, &token_id, &2_000i128, &10_000i128, &17_280u32, &false);
             TokenAdminClient::new(&env, &token_id).mint(&vault_id, &5_000i128);
             vault.allocate_unallocated_to_bucket(&mux_id, &token_id, &5_000i128);
 
@@ -1096,8 +1149,8 @@ mod tests {
             vault.advance_mode(&MigrationMode::HybridEnforced);
 
             let dst_bucket = src_bucket + dst_offset;
-            vault.configure_bucket(&src_bucket, &5_000i128, &50_000i128, &false);
-            vault.configure_bucket(&dst_bucket, &5_000i128, &50_000i128, &false);
+            vault.configure_bucket(&src_bucket, &token_id, &5_000i128, &50_000i128, &17_280u32, &false);
+            vault.configure_bucket(&dst_bucket, &token_id, &5_000i128, &50_000i128, &17_280u32, &false);
             TokenAdminClient::new(&env, &token_id).mint(&vault_id, &20_000i128);
             vault.allocate_unallocated_to_bucket(&src_bucket, &token_id, &10_000i128);
             vault.allocate_unallocated_to_bucket(&dst_bucket, &token_id, &10_000i128);
@@ -1147,7 +1200,7 @@ mod tests {
             let (_admin, _beacon_id, vault, vault_id) =
                 setup_vault_and_beacon(&env, bundle, AlgId::MlDsa65, false);
             vault.advance_mode(&MigrationMode::HybridEnforced);
-            vault.configure_bucket(&101u64, &1000i128, &5000i128, &false);
+            vault.configure_bucket(&101u64, &token_id, &1000i128, &5000i128, &17_280u32, &false);
             TokenAdminClient::new(&env, &token_id).mint(&vault_id, &5_000i128);
             vault.allocate_unallocated_to_bucket(&101u64, &token_id, &5_000i128);
 
