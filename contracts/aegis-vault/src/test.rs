@@ -246,14 +246,11 @@ fn test_cap84_muxed_contract_w_strkey_isolation() {
         "WAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADCKU",
     );
     assert_eq!(w_zero.id(), Some(0));
-    assert!(crate::muxed::validate_muxed_target(&w_zero, 0, true).is_ok());
+    assert!(crate::muxed::ensure_recipient_id(&w_zero, true).is_ok());
+    let plain: MuxedAddress = Address::generate(&env).into();
+    assert!(crate::muxed::ensure_recipient_id(&plain, false).is_ok());
     assert_eq!(
-        crate::muxed::validate_muxed_target(&w_zero, 101, true),
-        Err(AegisError::ErrMuxMismatch)
-    );
-    let plain_mux: MuxedAddress = Address::generate(&env).into();
-    assert_eq!(
-        crate::muxed::validate_muxed_target(&plain_mux, 101, true),
+        crate::muxed::ensure_recipient_id(&plain, true),
         Err(AegisError::ErrMuxMismatch)
     );
 }

@@ -3,8 +3,8 @@
 pub mod events;
 
 use soroban_sdk::{
-    contract, contractclient, contracterror, contractimpl, contracttype, symbol_short, Address,
-    BytesN, Env, String, Vec,
+    contract, contractclient, contracterror, contractimpl, contracttype, symbol_short,
+    xdr::ScErrorType, Address, BytesN, Env, Executable, String, Vec,
 };
 
 #[contractclient(name = "ManagedVaultClient")]
@@ -67,11 +67,31 @@ pub struct PendingUpgrade {
     pub executed: bool,
 }
 
+/// What one vault did with a dispatched upgrade.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DispatchResult {
+    Upgraded,
+    AlreadyCurrent,
+    /// Not registered, paused, vetoed or pinned here, so the vault was not called.
+    Skipped,
+    /// The vault's error code, or 0 if it failed without one.
+    Refused(u32),
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DispatchOutcome {
+    pub vault: Address,
+    pub result: DispatchResult,
+}
+
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VaultState {
     pub registered: bool,
     pub paused: bool,
+    /// Fleet version whose code the vault is known to run, or 0 if unknown.
     pub effective_version: u64,
     pub vetoed_version: u64,
     pub pinned_wasm_hash: Option<BytesN<32>>,
@@ -117,15 +137,20 @@ impl FleetBeacon {
         let cfg = Self::load_config(&env)?;
         cfg.admin.require_auth();
 
-        let key = BeaconKey::Vault(vault);
+        let key = BeaconKey::Vault(vault.clone());
         if env.storage().persistent().has(&key) {
             return Err(BeaconError::ErrAlreadyRegistered);
         }
 
+        // Record the version only if the vault really runs that code.
+        let effective_version = match vault.executable() {
+            Some(Executable::Wasm(hash)) if hash == cfg.shared_wasm_hash => cfg.fleet_version,
+            _ => 0,
+        };
         let vs = VaultState {
             registered: true,
             paused: false,
-            effective_version: cfg.fleet_version,
+            effective_version,
             vetoed_version: 0,
             pinned_wasm_hash: None,
         };
@@ -213,65 +238,13 @@ impl FleetBeacon {
         Ok(())
     }
 
-    pub fn activate_fleet_upgrade(
-        env: Env,
-        target_vaults: Vec<Address>,
-    ) -> Result<u32, BeaconError> {
-        let mut cfg = Self::load_config(&env)?;
-        cfg.admin.require_auth();
-
-        let mut pending: PendingUpgrade = env
-            .storage()
-            .instance()
-            .get(&BeaconKey::Pending)
-            .ok_or(BeaconError::ErrNoPendingUpgrade)?;
-
-        if pending.executed {
-            return Err(BeaconError::ErrNoPendingUpgrade);
-        }
-
-        // INV-4: Timelocked fleet upgrade cannot activate before activation_ledger.
-        if env.ledger().sequence() < pending.activation_ledger {
-            return Err(BeaconError::ErrTimelockActive);
-        }
-
-        cfg.fleet_version = pending.target_version;
-        cfg.shared_wasm_hash = pending.new_wasm_hash.clone();
-        pending.executed = true;
-
-        let mut updated: u32 = 0;
-        for vault in target_vaults.iter() {
-            let key = BeaconKey::Vault(vault);
-            if let Some(mut vs) = env.storage().persistent().get::<_, VaultState>(&key) {
-                if !vs.paused
-                    && vs.vetoed_version != pending.target_version
-                    && vs.pinned_wasm_hash.is_none()
-                {
-                    vs.effective_version = pending.target_version;
-                    set_beacon_persistent_extended(&env, &key, &vs);
-                    updated = updated.saturating_add(1);
-                }
-            }
-        }
-
-        env.storage().instance().set(&BeaconKey::Config, &cfg);
-        env.storage().instance().set(&BeaconKey::Pending, &pending);
-        extend_beacon_instance_ttl(&env);
-        emit_fleet_tick(
-            &env,
-            symbol_short!("active"),
-            cfg.fleet_version,
-            env.ledger().sequence(),
-        );
-        Ok(updated)
-    }
-
-    /// Executes an end-to-end timelocked upgrade across eligible registered vaults by
-    /// invoking `apply_fleet_upgrade` directly on each non-paused, non-vetoed, unpinned vault.
+    /// Sends the queued upgrade to each vault once the timelock has passed, and reports what
+    /// each one did. A vault that refuses does not hold up the others and can be tried again
+    /// later. Its recorded version only changes when it accepts the new code.
     pub fn dispatch_vault_upgrades(
         env: Env,
         target_vaults: Vec<Address>,
-    ) -> Result<u32, BeaconError> {
+    ) -> Result<Vec<DispatchOutcome>, BeaconError> {
         let mut cfg = Self::load_config(&env)?;
         cfg.admin.require_auth();
 
@@ -289,22 +262,10 @@ impl FleetBeacon {
         cfg.shared_wasm_hash = pending.new_wasm_hash.clone();
         pending.executed = true;
 
-        let mut updated: u32 = 0;
+        let mut outcomes = Vec::new(&env);
         for vault in target_vaults.iter() {
-            let key = BeaconKey::Vault(vault.clone());
-            if let Some(mut vs) = env.storage().persistent().get::<_, VaultState>(&key) {
-                if !vs.paused
-                    && vs.vetoed_version != pending.target_version
-                    && vs.pinned_wasm_hash.is_none()
-                    && vs.effective_version < pending.target_version
-                {
-                    ManagedVaultClient::new(&env, &vault)
-                        .apply_fleet_upgrade(&pending.target_version, &pending.new_wasm_hash);
-                    vs.effective_version = pending.target_version;
-                    set_beacon_persistent_extended(&env, &key, &vs);
-                    updated = updated.saturating_add(1);
-                }
-            }
+            let result = Self::upgrade_one(&env, &vault, &pending);
+            outcomes.push_back(DispatchOutcome { vault, result });
         }
 
         env.storage().instance().set(&BeaconKey::Config, &cfg);
@@ -316,7 +277,7 @@ impl FleetBeacon {
             cfg.fleet_version,
             env.ledger().sequence(),
         );
-        Ok(updated)
+        Ok(outcomes)
     }
 
     /// Publishes an uploaded Wasm hash into a CAP-85 `ExecutableRefs` persistent tag
@@ -383,6 +344,33 @@ impl FleetBeacon {
             }
         }
         Ok(())
+    }
+
+    fn upgrade_one(env: &Env, vault: &Address, pending: &PendingUpgrade) -> DispatchResult {
+        let key = BeaconKey::Vault(vault.clone());
+        let Some(mut vs) = env.storage().persistent().get::<_, VaultState>(&key) else {
+            return DispatchResult::Skipped;
+        };
+        if vs.paused || vs.vetoed_version == pending.target_version || vs.pinned_wasm_hash.is_some()
+        {
+            return DispatchResult::Skipped;
+        }
+        if vs.effective_version >= pending.target_version {
+            return DispatchResult::AlreadyCurrent;
+        }
+        match ManagedVaultClient::new(env, vault)
+            .try_apply_fleet_upgrade(&pending.target_version, &pending.new_wasm_hash)
+        {
+            Ok(_) => {
+                vs.effective_version = pending.target_version;
+                set_beacon_persistent_extended(env, &key, &vs);
+                DispatchResult::Upgraded
+            }
+            Err(Ok(err)) if err.is_type(ScErrorType::Contract) => {
+                DispatchResult::Refused(err.get_code())
+            }
+            Err(_) => DispatchResult::Refused(0),
+        }
     }
 
     fn load_config(env: &Env) -> Result<BeaconConfig, BeaconError> {

@@ -455,3 +455,15 @@ impl MockChainlinkProxy {
         })
     }
 }
+
+// ---------------------------------------------------------------------------
+// A vault that accepts every fleet upgrade
+// ---------------------------------------------------------------------------
+
+#[contract]
+pub struct MockManagedVault;
+
+#[contractimpl]
+impl MockManagedVault {
+    pub fn apply_fleet_upgrade(_env: Env, _proposed_version: u64, _new_wasm_hash: BytesN<32>) {}
+}

@@ -1,18 +1,29 @@
 //! Regression tests for weaknesses found in review. Each one fails against the code before its fix.
 
+extern crate std;
+
 mod common;
 
 use soroban_sdk::{
-    testutils::{Address as _, Ledger as _},
+    testutils::{Address as _, Events as _, Ledger as _, MuxedAddress as _},
     token::StellarAssetClient,
-    vec, Address, Bytes, BytesN, IntoVal, MuxedAddress, Val, Vec as SdkVec,
+    vec, Address, Bytes, BytesN, IntoVal, MuxedAddress, String as SdkString, Symbol, Val,
+    Vec as SdkVec,
 };
 
 use aegis_harness::crypto_helper::DemoSignerBundle;
+use aegis_harness::test_doubles::{
+    MockChainlinkProxy, MockChainlinkProxyClient, MockManagedVault, MockReflectorOracle,
+    MockReflectorOracleClient,
+};
 use aegis_vault::error::AegisError;
 use aegis_vault::session::verify_auth_with_threshold_read_only;
-use aegis_vault::state::{AlgId, DataKey, HybridSignature, SignerSet, MAX_PAUSE_OVERRIDE_LEDGERS};
+use aegis_vault::state::{
+    AlgId, DataKey, HybridSignature, OracleFeedKind, OracleFeedSpec, OracleGuardPolicy, SignerSet,
+    MAX_PAUSE_OVERRIDE_LEDGERS,
+};
 use common::*;
+use fleet_beacon::DispatchResult;
 
 /// Signs a payment with both quorum keys.
 fn spend_sig(
@@ -402,4 +413,239 @@ fn inv_quorum_can_book_a_clawback_loss() {
     assert_eq!(write_off(300), Ok(Ok(700)));
     assert_eq!(ctx.vault.get_total_allocated(&token), 1_700);
     assert_eq!(pay(1), Ok(Ok(())));
+}
+
+// 7. ------------------------------------------------------------------------------------------
+
+#[test]
+fn inv_muxed_recipient_id_reaches_the_token() {
+    let ctx = setup();
+    let env = &ctx.env;
+    seal(&ctx);
+    env.mock_all_auths();
+    ctx.vault
+        .configure_bucket(&101u64, &ctx.token, &100i128, &1_000i128, &100u32, &true);
+    let token = fund(&ctx, 101, 100);
+    let custodian = Address::generate(env);
+    let pay = |to: &MuxedAddress, nonce| {
+        let sig = spend_sig(&ctx, &token, to, 101, 10, nonce);
+        ctx.vault
+            .try_execute_spend(&token, to, &101u64, &10i128, &sig)
+    };
+
+    // This bucket insists on an ID, so a deposit the custodian could not attribute is refused.
+    assert_eq!(
+        pay(&custodian.clone().into(), 1),
+        Err(Ok(AegisError::ErrMuxMismatch))
+    );
+
+    // Customer 999 is the custodian's number, unrelated to bucket 101.
+    let customer = MuxedAddress::new(custodian.clone(), 999);
+    assert_eq!(pay(&customer, 2), Ok(Ok(())));
+    let transfer = env.events().all().filter_by_contract(&token);
+    let seen = std::format!("{:?}", transfer);
+    assert!(
+        seen.contains("to_muxed_id") && seen.contains("999"),
+        "{seen}"
+    );
+
+    // The ID is signed: the same signature cannot credit another customer.
+    let sig = spend_sig(&ctx, &token, &customer, 101, 10, 3);
+    assert_eq!(
+        ctx.vault.try_execute_spend(
+            &token,
+            &MuxedAddress::new(custodian, 998),
+            &101u64,
+            &10i128,
+            &sig
+        ),
+        Err(Ok(AegisError::ErrInvalidActionPayload))
+    );
+}
+
+// 8. ------------------------------------------------------------------------------------------
+
+#[test]
+fn inv_one_refusing_vault_does_not_block_the_fleet() {
+    let ctx = setup();
+    let env = &ctx.env;
+    seal(&ctx);
+    env.mock_all_auths();
+    let willing = env.register(MockManagedVault, ());
+    let stranger = Address::generate(env);
+    ctx.beacon.register_vault(&willing);
+    // Nothing has confirmed what code this vault runs.
+    assert_eq!(ctx.beacon.get_vault_state(&willing).effective_version, 0);
+
+    let wasm_hash = env.deployer().upload_contract_wasm(minimal_wasm(env));
+    let version = ctx.beacon.queue_fleet_upgrade(&wasm_hash, &5u32);
+    env.ledger().with_mut(|l| l.sequence_number += 10);
+    let targets = vec![env, ctx.vault_id.clone(), willing.clone(), stranger];
+    let dispatch = || {
+        ctx.beacon
+            .dispatch_vault_upgrades(&targets)
+            .iter()
+            .map(|o| o.result)
+            .collect::<std::vec::Vec<_>>()
+    };
+
+    assert_eq!(
+        dispatch(),
+        [
+            DispatchResult::Refused(AegisError::ErrUpgradeNotApproved as u32),
+            DispatchResult::Upgraded,
+            DispatchResult::Skipped
+        ]
+    );
+    // A refusal is not recorded as an upgrade, so the vault can still follow later.
+    assert_eq!(
+        ctx.beacon.get_vault_state(&ctx.vault_id).effective_version,
+        0
+    );
+    ctx.vault.approve_fleet_upgrade(&version, &wasm_hash);
+    assert_eq!(
+        dispatch(),
+        [
+            DispatchResult::Upgraded,
+            DispatchResult::AlreadyCurrent,
+            DispatchResult::Skipped
+        ]
+    );
+}
+
+// 9. ------------------------------------------------------------------------------------------
+
+#[test]
+fn inv_price_guard_stops_when_both_feeds_agree_on_a_depeg() {
+    let ctx = setup();
+    let env = &ctx.env;
+    env.mock_all_auths();
+    env.ledger().with_mut(|l| l.timestamp = 1_000_000);
+    let reflector_id = env.register(MockReflectorOracle, ());
+    let chainlink_id = env.register(MockChainlinkProxy, ());
+    let chainlink = MockChainlinkProxyClient::new(env, &chainlink_id);
+    let set_price = |price_e8: i128| {
+        MockReflectorOracleClient::new(env, &reflector_id).set_feed(
+            &14u32,
+            &(price_e8 * 1_000_000),
+            &999_990u64,
+        );
+        chainlink.set_round(&price_e8, &999_990u64);
+    };
+    let policy = |symbol: &str, min_price_e8: i128, max_price_e8: i128| {
+        let feed = |contract: &Address, kind, decimals| OracleFeedSpec {
+            contract: contract.clone(),
+            kind,
+            feed_id: BytesN::from_array(env, &[1u8; 32]),
+            asset_symbol: Symbol::new(env, symbol),
+            decimals,
+        };
+        OracleGuardPolicy {
+            primary: feed(&reflector_id, OracleFeedKind::Reflector, 14),
+            secondary: feed(&chainlink_id, OracleFeedKind::Chainlink, 18),
+            max_staleness_secs: 300,
+            max_bps_spread: 150,
+            min_price_e8,
+            max_price_e8,
+            enabled: true,
+        }
+    };
+
+    for (min, max) in [(0, 103_000_000), (103_000_000, 97_000_000)] {
+        assert_eq!(
+            ctx.vault
+                .try_configure_oracle_guard(&policy("USDC", min, max)),
+            Err(Ok(AegisError::ErrInvalidOracleConfig))
+        );
+    }
+    ctx.vault
+        .configure_oracle_guard(&policy("USDC", 97_000_000, 103_000_000));
+    let out_of_band = AegisError::ErrOraclePriceOutOfBand as u32;
+    for (price, code) in [
+        (100_000_000, 0),
+        (97_000_000, 0),
+        (96_999_999, out_of_band),
+        (92_000_000, out_of_band),
+        (103_000_001, out_of_band),
+    ] {
+        set_price(price);
+        assert_eq!(ctx.vault.probe_oracle_guard(), code, "price {price}");
+    }
+
+    // A feed has to describe itself as the configured asset, whatever that asset is.
+    set_price(100_000_000);
+    ctx.vault
+        .configure_oracle_guard(&policy("EURC", 97_000_000, 103_000_000));
+    let wrong_asset = AegisError::ErrInvalidOracleConfig as u32;
+    assert_eq!(ctx.vault.probe_oracle_guard(), wrong_asset);
+    chainlink.set_metadata(&18u32, &SdkString::from_str(env, "EURCX/USD"));
+    assert_eq!(ctx.vault.probe_oracle_guard(), wrong_asset);
+    chainlink.set_metadata(&18u32, &SdkString::from_str(env, "EURC/USD"));
+    assert_eq!(ctx.vault.probe_oracle_guard(), 0);
+}
+
+// 12. -----------------------------------------------------------------------------------------
+
+#[test]
+fn inv_audit_reports_what_a_payment_would_return() {
+    let ctx = setup();
+    let env = &ctx.env;
+    seal(&ctx);
+    env.mock_all_auths();
+    let configure = |mux_id: u64| {
+        ctx.vault
+            .configure_bucket(&mux_id, &ctx.token, &100i128, &150i128, &100u32, &false)
+    };
+    configure(101);
+    configure(103);
+    let token = fund(&ctx, 101, 1_000);
+    fund(&ctx, 103, 1_000);
+    ctx.vault.configure_channel_policy(
+        &token,
+        &Address::generate(env),
+        &vec![env, Address::generate(env)],
+        &100i128,
+        &10u32,
+    );
+    let to: MuxedAddress = Address::generate(env).into();
+
+    // Runs both on the same state and returns the shared result code (0 means paid).
+    let compare = |mux_id: u64, amount: i128, sig: &HybridSignature| {
+        let audited = ctx
+            .vault
+            .audit_rejected_attempt(&token, &to, &mux_id, &amount, sig);
+        let executed = match ctx
+            .vault
+            .try_execute_spend(&token, &to, &mux_id, &amount, sig)
+        {
+            Ok(_) => 0,
+            Err(Ok(e)) => e as u32,
+            Err(Err(e)) => panic!("{e:?}"),
+        };
+        assert_eq!(audited, executed, "bucket {mux_id}, amount {amount}");
+        executed
+    };
+    let signed =
+        |mux_id: u64, amount: i128, nonce: u64| spend_sig(&ctx, &token, &to, mux_id, amount, nonce);
+
+    let paid = signed(101, 100, 1);
+    assert_eq!(compare(101, 100, &paid), 0);
+    assert_eq!(
+        compare(101, 10, &paid),
+        AegisError::ErrInvalidActionPayload as u32
+    );
+    assert_eq!(
+        compare(101, 60, &signed(101, 60, 2)),
+        AegisError::ErrBucketCapExceeded as u32
+    );
+    // The audit used to report this one as fine: bucket 103 may only pay through channels.
+    assert_eq!(
+        compare(103, 10, &signed(103, 10, 3)),
+        AegisError::ErrChannelActive as u32
+    );
+    StellarAssetClient::new(env, &token).clawback(&ctx.vault_id, &1i128);
+    assert_eq!(
+        compare(101, 10, &signed(101, 10, 4)),
+        AegisError::ErrInsufficientBucketBalance as u32
+    );
 }

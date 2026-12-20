@@ -8,6 +8,7 @@ pub mod events;
 pub mod muxed;
 pub mod oracle_guard;
 pub mod session;
+pub mod spend;
 pub mod state;
 pub mod window;
 
@@ -25,9 +26,9 @@ use crate::bridge::{
     execute_cross_chain_bridge_inner, receive_cctp_inbound_inner, sync_cross_chain_policy_inner,
 };
 use crate::channel_guard::{
-    configure_channel_policy_inner, ensure_fleet_and_bucket_active, finish_channel_refund_inner,
-    open_inference_channel_inner, reconcile_closed_channel_inner, start_channel_reclaim_inner,
-    top_up_inference_channel_inner, BeaconVaultState, FleetBeaconViewClient, BUCKET_INFERENCE_ID,
+    configure_channel_policy_inner, finish_channel_refund_inner, open_inference_channel_inner,
+    reconcile_closed_channel_inner, start_channel_reclaim_inner, top_up_inference_channel_inner,
+    BeaconVaultState, FleetBeaconViewClient,
 };
 use crate::error::AegisError;
 use crate::events::{
@@ -35,16 +36,16 @@ use crate::events::{
     emit_gov_sealed, emit_key_enrolled, emit_mode_adv, emit_oracle_chk, emit_spend_ok,
 };
 use crate::muxed::{
-    check_and_record_bucket_spend, check_bucket_cap_read_only, compute_bridge_payload_hash,
-    compute_channel_open_payload_hash, compute_channel_topup_payload_hash,
-    compute_domain_digest_v2, compute_key_possession_digest, compute_policy_sync_payload_hash,
-    compute_spend_payload_hash, credit_bucket_balance, debit_bucket_balance, get_bucket_balance,
-    get_total_allocated_balance, load_open_bucket, mark_nonce_used, validate_muxed_target,
-    validate_sig_window, verify_vault_outflow_delta, write_off_bucket_shortfall,
+    check_and_record_bucket_spend, compute_bridge_payload_hash, compute_channel_open_payload_hash,
+    compute_channel_topup_payload_hash, compute_domain_digest_v2, compute_key_possession_digest,
+    compute_policy_sync_payload_hash, compute_spend_payload_hash, credit_bucket_balance,
+    debit_bucket_balance, get_bucket_balance, get_total_allocated_balance, load_open_bucket,
+    mark_nonce_used, validate_sig_window, verify_vault_outflow_delta, write_off_bucket_shortfall,
     DOMAIN_TAG_ACTION_AUTH, DOMAIN_TAG_CHECK_AUTH,
 };
 use crate::oracle_guard::{check_oracle_guard_if_configured, validate_oracle_policy_config};
 use crate::session::{enroll_session_key_inner, revoke_session_key_inner};
+use crate::spend::check_spend;
 use crate::state::{
     extend_instance_ttl, extend_persistent_ttl, set_persistent_extended, AgentSessionKey, AlgId,
     BridgeRail, BucketCap, ChannelFundingPolicy, ChannelRecord, CrossChainPolicy, DataKey,
@@ -406,78 +407,20 @@ impl AegisVault {
     ) -> Result<(), AegisError> {
         let config = Self::load_policy(&env)?;
         let signers = Self::load_signers(&env)?;
-        if config.is_demo_fault_only {
-            return Err(AegisError::ErrInvalidOracleConfig);
-        }
+        let approved = check_spend(
+            &env, &config, &signers, &token, &recipient, mux_id, amount, &sig,
+        )?;
 
-        if sig.mux_id != mux_id {
-            return Err(AegisError::ErrMuxMismatch);
-        }
-
-        ensure_fleet_and_bucket_active(&env, &config, mux_id, true)?;
-
-        // When Bucket #103 has ChannelPolicy configured, enforce that #103 funds
-        // can only flow to allowlisted channel recipients via open/top_up.
-        if mux_id == BUCKET_INFERENCE_ID && env.storage().persistent().has(&DataKey::ChannelPolicy)
-        {
-            return Err(AegisError::ErrChannelActive);
-        }
-
-        let bucket: BucketCap = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Bucket(mux_id))
-            .ok_or(AegisError::ErrBucketNotConfigured)?;
-        let recipient_addr =
-            validate_muxed_target(&recipient, mux_id, bucket.require_muxed_recipient)?;
-
-        check_bucket_cap_read_only(&env, mux_id, &token, amount)?;
-        if get_bucket_balance(&env, mux_id, &token) < amount {
-            return Err(AegisError::ErrInsufficientBucketBalance);
-        }
-
-        let cc_opt: Option<CrossChainPolicy> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::CrossChainPolicy(mux_id));
-        if let Some(ref cc_policy) = cc_opt {
-            let _ = evaluate_sliding_window(&env, mux_id, cc_policy, amount, false)?;
-        }
-
-        let rem_ttl = validate_sig_window(&env, &sig)?;
-        let expected_payload_hash =
-            compute_spend_payload_hash(&env, &token, &recipient, mux_id, amount);
-        if sig.payload_hash != expected_payload_hash {
-            return Err(AegisError::ErrInvalidActionPayload);
-        }
-
-        let digest = compute_domain_digest_v2(
-            &env,
-            DOMAIN_TAG_ACTION_AUTH,
-            mux_id,
-            config.epoch,
-            sig.nonce,
-            sig.valid_until_ledger,
-            &expected_payload_hash,
-        );
-
-        let nonce_key = DataKey::UsedNonce(digest.clone());
-        if env.storage().persistent().has(&nonce_key) {
-            return Err(AegisError::ErrReplayOrStaleEpoch);
-        }
-
-        verify_hybrid_auth_core(&env, &config, &signers, &digest, &sig)?;
-
-        mark_nonce_used(&env, &digest, rem_ttl);
+        mark_nonce_used(&env, &approved.digest, approved.nonce_ttl);
         check_and_record_bucket_spend(&env, mux_id, &token, amount)?;
-        if let Some(ref cc_policy) = cc_opt {
-            let _ = evaluate_sliding_window(&env, mux_id, cc_policy, amount, true)?;
+        if let Some(ref policy) = approved.cross_chain {
+            evaluate_sliding_window(&env, mux_id, policy, amount, true)?;
         }
         debit_bucket_balance(&env, mux_id, &token, amount)?;
 
         let vault_addr = env.current_contract_address();
         let before_bal = token::Client::new(&env, &token).balance(&vault_addr);
-        token::Client::new(&env, &token).transfer(&vault_addr, &recipient_addr, &amount);
+        token::Client::new(&env, &token).transfer(&vault_addr, &recipient, &amount);
         verify_vault_outflow_delta(&env, &token, before_bal, amount)?;
 
         emit_spend_ok(&env, mux_id, amount, config.epoch, sig.nonce);
@@ -494,48 +437,14 @@ impl AegisVault {
         amount: i128,
         sig: HybridSignature,
     ) -> Result<u32, AegisError> {
-        let config = Self::load_policy(&env)?;
-        let signers = Self::load_signers(&env)?;
-
-        let check = (|| -> Result<(), AegisError> {
-            if sig.mux_id != mux_id {
-                return Err(AegisError::ErrMuxMismatch);
-            }
-            ensure_fleet_and_bucket_active(&env, &config, mux_id, true)?;
-            let bucket: BucketCap = env
-                .storage()
-                .persistent()
-                .get(&DataKey::Bucket(mux_id))
-                .ok_or(AegisError::ErrBucketNotConfigured)?;
-            let _ = validate_muxed_target(&recipient, mux_id, bucket.require_muxed_recipient)?;
-            check_bucket_cap_read_only(&env, mux_id, &token, amount)?;
-            let _ = validate_sig_window(&env, &sig)?;
-            let expected_payload_hash =
-                compute_spend_payload_hash(&env, &token, &recipient, mux_id, amount);
-            if sig.payload_hash != expected_payload_hash {
-                return Err(AegisError::ErrInvalidActionPayload);
-            }
-            let digest = compute_domain_digest_v2(
-                &env,
-                DOMAIN_TAG_ACTION_AUTH,
-                mux_id,
-                config.epoch,
-                sig.nonce,
-                sig.valid_until_ledger,
-                &expected_payload_hash,
-            );
-            if env
-                .storage()
-                .persistent()
-                .has(&DataKey::UsedNonce(digest.clone()))
-            {
-                return Err(AegisError::ErrReplayOrStaleEpoch);
-            }
-            verify_hybrid_auth_core(&env, &config, &signers, &digest, &sig)
-        })();
+        let config = Self::load_policy_read_only(&env)?;
+        let signers = Self::load_signers_read_only(&env)?;
+        let check = check_spend(
+            &env, &config, &signers, &token, &recipient, mux_id, amount, &sig,
+        );
 
         match check {
-            Ok(()) => Ok(0),
+            Ok(_) => Ok(0),
             Err(err) => {
                 let code = err as u32;
                 emit_auth_deny(&env, code, mux_id, config.epoch);

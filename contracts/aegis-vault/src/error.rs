@@ -74,4 +74,6 @@ pub enum AegisError {
     ErrSharedExecutableBound = 35,
     /// The bucket is configured for a different token.
     ErrTokenMismatch = 36,
+    /// A price feed reports a value outside the configured absolute band.
+    ErrOraclePriceOutOfBand = 37,
 }

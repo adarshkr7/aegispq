@@ -243,6 +243,10 @@ pub struct OracleGuardPolicy {
     pub secondary: OracleFeedSpec,
     pub max_staleness_secs: u64,
     pub max_bps_spread: u32,
+    /// Both feeds must report a USD price (8 decimals) inside this range. Two feeds that agree on
+    /// a depegged price would pass the spread check alone.
+    pub min_price_e8: i128,
+    pub max_price_e8: i128,
     pub enabled: bool,
 }
 

@@ -9,7 +9,9 @@ use soroban_sdk::{
     vec, Address, BytesN, Env, IntoVal, String,
 };
 
-use crate::{BeaconError, BeaconKey, FleetBeacon, FleetBeaconClient};
+use crate::{
+    BeaconError, BeaconKey, DispatchOutcome, DispatchResult, FleetBeacon, FleetBeaconClient,
+};
 
 #[contracttype]
 #[derive(Clone)]
@@ -44,6 +46,10 @@ impl MockManagedVault {
     }
 }
 
+fn results(outcomes: &soroban_sdk::Vec<DispatchOutcome>) -> std::vec::Vec<DispatchResult> {
+    outcomes.iter().map(|o| o.result).collect()
+}
+
 #[test]
 fn test_fleet_beacon_timelock_pause_and_veto() {
     let env = Env::new_with_config(EnvTestConfig {
@@ -55,9 +61,9 @@ fn test_fleet_beacon_timelock_pause_and_veto() {
     });
 
     let admin = Address::generate(&env);
-    let v1 = Address::generate(&env);
-    let v2 = Address::generate(&env);
-    let v3 = Address::generate(&env);
+    let v1 = env.register(MockManagedVault, ());
+    let v2 = env.register(MockManagedVault, ());
+    let v3 = env.register(MockManagedVault, ());
 
     let beacon_id = env.register(FleetBeacon, ());
     let beacon = FleetBeaconClient::new(&env, &beacon_id);
@@ -78,7 +84,7 @@ fn test_fleet_beacon_timelock_pause_and_veto() {
 
     let targets = vec![&env, v1.clone(), v2.clone(), v3.clone()];
     assert_eq!(
-        beacon.try_activate_fleet_upgrade(&targets),
+        beacon.try_dispatch_vault_upgrades(&targets),
         Err(Ok(BeaconError::ErrTimelockActive))
     );
 
@@ -101,11 +107,17 @@ fn test_fleet_beacon_timelock_pause_and_veto() {
         Err(Ok(BeaconError::ErrFleetVetoed))
     );
 
-    let updated = beacon.activate_fleet_upgrade(&targets);
-    assert_eq!(updated, 1);
+    assert_eq!(
+        results(&beacon.dispatch_vault_upgrades(&targets)),
+        [
+            DispatchResult::Upgraded,
+            DispatchResult::Skipped,
+            DispatchResult::Skipped
+        ]
+    );
     assert_eq!(beacon.get_vault_state(&v1).effective_version, 2);
-    assert_eq!(beacon.get_vault_state(&v2).effective_version, 1);
-    assert_eq!(beacon.get_vault_state(&v3).effective_version, 1);
+    assert_eq!(beacon.get_vault_state(&v2).effective_version, 0);
+    assert_eq!(beacon.get_vault_state(&v3).effective_version, 0);
     assert!(beacon.get_vault_state(&v3).paused);
 
     // Pure read-only view check: get_vault_state must NOT extend storage TTL, whereas bump_beacon_ttl does
@@ -166,8 +178,10 @@ fn test_fleet_beacon_dispatch_vault_upgrades_end_to_end() {
     );
 
     env.ledger().with_mut(|l| l.sequence_number = 110);
-    let upgraded = beacon.dispatch_vault_upgrades(&targets);
-    assert_eq!(upgraded, 1);
+    assert_eq!(
+        results(&beacon.dispatch_vault_upgrades(&targets)),
+        [DispatchResult::Upgraded, DispatchResult::Skipped]
+    );
     assert_eq!(v1.upgraded_version(), 2);
     assert_eq!(v1.upgraded_hash(), Some(w2));
     assert_eq!(v2.upgraded_version(), 1);
@@ -199,7 +213,7 @@ fn test_fleet_beacon_requires_real_admin_auth() {
         }])
         .init_beacon(&admin, &w1, &10u32);
 
-    // Attacker cannot register vault or activate fleet upgrade
+    // Attacker cannot register vault or dispatch an upgrade
     assert!(beacon
         .mock_auths(&[MockAuth {
             address: &attacker,
@@ -244,11 +258,11 @@ fn test_fleet_beacon_requires_real_admin_auth() {
             address: &attacker,
             invoke: &MockAuthInvoke {
                 contract: &beacon_id,
-                fn_name: "activate_fleet_upgrade",
+                fn_name: "dispatch_vault_upgrades",
                 args: (&targets,).into_val(&env),
                 sub_invokes: &[],
             },
         }])
-        .try_activate_fleet_upgrade(&targets)
+        .try_dispatch_vault_upgrades(&targets)
         .is_err());
 }

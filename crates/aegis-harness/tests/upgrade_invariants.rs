@@ -924,6 +924,8 @@ fn inv_oracle_guard_dual_feed_and_fault_circuit_breaker() {
             },
             max_staleness_secs: 300,
             max_bps_spread: 150,
+            min_price_e8: 97_000_000,
+            max_price_e8: 103_000_000,
             enabled: true,
         }),
         Err(Ok(AegisError::ErrInvalidOracleConfig))
@@ -953,6 +955,8 @@ fn inv_oracle_guard_dual_feed_and_fault_circuit_breaker() {
             },
             max_staleness_secs: 300,
             max_bps_spread: 150,
+            min_price_e8: 97_000_000,
+            max_price_e8: 103_000_000,
             enabled: true,
         }),
         Err(Ok(AegisError::ErrInvalidOracleConfig))
@@ -976,6 +980,8 @@ fn inv_oracle_guard_dual_feed_and_fault_circuit_breaker() {
         },
         max_staleness_secs: 300,
         max_bps_spread: 150,
+        min_price_e8: 97_000_000,
+        max_price_e8: 103_000_000,
         enabled: true,
     });
 
@@ -1149,6 +1155,8 @@ fn inv_oracle_guard_dual_feed_and_fault_circuit_breaker() {
         },
         max_staleness_secs: 300,
         max_bps_spread: 150,
+        min_price_e8: 97_000_000,
+        max_price_e8: 103_000_000,
         enabled: true,
     });
     assert_eq!(
@@ -1260,7 +1268,7 @@ fn inv_p0_canonical_action_binding_and_cross_method_replay() {
     assert_eq!(
         ctx.vault
             .try_execute_spend(&ctx.token_id, &recip_w101, &101u64, &1_000i128, &spend_sig),
-        Err(Ok(AegisError::ErrMuxMismatch))
+        Err(Ok(AegisError::ErrInvalidActionPayload))
     );
     // Expired valid_until_ledger fails
     let mut expired_sig = spend_sig.clone();
@@ -2092,6 +2100,8 @@ fn inv_p1_ttl_archival_and_fail_closed_storage() {
         },
         max_staleness_secs: 300,
         max_bps_spread: 150,
+        min_price_e8: 97_000_000,
+        max_price_e8: 103_000_000,
         enabled: true,
     });
 

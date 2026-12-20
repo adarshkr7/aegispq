@@ -12,6 +12,7 @@ use aegis_harness::crypto_helper::DemoSignerBundle;
 use aegis_vault::error::AegisError;
 use aegis_vault::state::MigrationMode;
 use common::*;
+use fleet_beacon::DispatchResult;
 
 #[test]
 fn inv_bootstrap_admin_cannot_enforce_without_quorum_cosignature() {
@@ -153,8 +154,15 @@ fn inv_classical_fleet_admin_cannot_push_code_without_quorum_consent() {
     let version = ctx.beacon.queue_fleet_upgrade(&wasm_hash, &5u32);
     env.ledger().with_mut(|l| l.sequence_number += 10);
 
+    let dispatch = || {
+        ctx.beacon
+            .dispatch_vault_upgrades(&targets)
+            .get_unchecked(0)
+            .result
+    };
+
     // The beacon admin is fully authorized here; only the vault's consent is missing.
-    assert!(ctx.beacon.try_dispatch_vault_upgrades(&targets).is_err());
+    assert_eq!(dispatch(), DispatchResult::Refused(34));
     env.as_contract(&ctx.beacon_id, || {
         assert_eq!(
             ctx.vault.try_apply_fleet_upgrade(&version, &wasm_hash),
@@ -165,10 +173,10 @@ fn inv_classical_fleet_admin_cannot_push_code_without_quorum_consent() {
     // Consent is bound to the exact hash.
     ctx.vault
         .approve_fleet_upgrade(&version, &BytesN::from_array(env, &[9u8; 32]));
-    assert!(ctx.beacon.try_dispatch_vault_upgrades(&targets).is_err());
+    assert_eq!(dispatch(), DispatchResult::Refused(34));
 
     ctx.vault.approve_fleet_upgrade(&version, &wasm_hash);
-    assert_eq!(ctx.beacon.dispatch_vault_upgrades(&targets), 1);
+    assert_eq!(dispatch(), DispatchResult::Upgraded);
 }
 
 #[test]

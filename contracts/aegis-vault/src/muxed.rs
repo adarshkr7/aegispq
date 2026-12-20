@@ -225,26 +225,31 @@ pub fn mark_nonce_used(env: &Env, digest: &BytesN<32>, remaining_ledgers: u32) {
     set_persistent_with_min_ttl(env, &key, &true, min_ttl);
 }
 
-/// Extracts optional muxed ID from a CAP-84 MuxedAddress (`W...` / `M...`),
-/// verifying it matches `expected_mux_id` when present or required by policy.
-pub fn validate_muxed_target(
-    recipient: &MuxedAddress,
-    expected_mux_id: u64,
-    require_muxed_id: bool,
-) -> Result<Address, AegisError> {
-    match recipient.id() {
-        Some(id) => {
-            if id != expected_mux_id {
-                return Err(AegisError::ErrMuxMismatch);
-            }
-        }
-        None => {
-            if require_muxed_id {
-                return Err(AegisError::ErrMuxMismatch);
-            }
-        }
+/// Buckets that pay exchanges or custodians can insist that the recipient carries an account ID,
+/// so a deposit without one is refused. The ID itself is the recipient's and is covered by the
+/// signature; it has nothing to do with the bucket the money comes from.
+pub fn ensure_recipient_id(recipient: &MuxedAddress, required: bool) -> Result<(), AegisError> {
+    if required && recipient.id().is_none() {
+        return Err(AegisError::ErrMuxMismatch);
     }
-    Ok(recipient.address())
+    Ok(())
+}
+
+/// Checks that a bucket can pay `amount` and that the vault really holds what its buckets claim.
+/// Returns the bucket balance and the total claimed.
+pub fn check_debit(
+    env: &Env,
+    mux_id: u64,
+    token: &Address,
+    amount: i128,
+) -> Result<(i128, i128), AegisError> {
+    let actual = token::Client::new(env, token).balance(&env.current_contract_address());
+    let total = get_total_allocated_balance(env, token);
+    let balance = get_bucket_balance(env, mux_id, token);
+    if total > actual || balance < amount || total < amount {
+        return Err(AegisError::ErrInsufficientBucketBalance);
+    }
+    Ok((balance, total))
 }
 
 /// Loads a bucket that is configured for `token` and not frozen.
@@ -368,18 +373,8 @@ pub fn debit_bucket_balance(
     if amount <= 0 {
         return Err(AegisError::ErrInvalidAmount);
     }
-    let vault_addr = env.current_contract_address();
-    let actual_bal = token::Client::new(env, token).balance(&vault_addr);
-    let total_alloc = get_total_allocated_balance(env, token);
-    if total_alloc > actual_bal {
-        return Err(AegisError::ErrInsufficientBucketBalance);
-    }
-
+    let (cur_bal, total_alloc) = check_debit(env, mux_id, token, amount)?;
     let bal_key = DataKey::BucketBalance(mux_id, token.clone());
-    let cur_bal = get_bucket_balance(env, mux_id, token);
-    if cur_bal < amount || total_alloc < amount {
-        return Err(AegisError::ErrInsufficientBucketBalance);
-    }
 
     let new_bal = cur_bal
         .checked_sub(amount)

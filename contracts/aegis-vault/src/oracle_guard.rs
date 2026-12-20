@@ -1,5 +1,5 @@
 use soroban_sdk::{
-    contractclient, contracterror, contracttype, Address, BytesN, Env, String, Symbol,
+    contractclient, contracterror, contracttype, xdr::ToXdr, Address, BytesN, Env, String, Symbol,
 };
 
 use crate::error::AegisError;
@@ -106,6 +106,8 @@ pub fn validate_oracle_policy_config(
         || policy.max_staleness_secs > MAX_ALLOWED_ORACLE_STALENESS_SECS
         || policy.max_bps_spread == 0
         || policy.max_bps_spread > MAX_ALLOWED_ORACLE_BPS_SPREAD
+        || policy.min_price_e8 <= 0
+        || policy.max_price_e8 < policy.min_price_e8
     {
         return Err(AegisError::ErrInvalidOracleConfig);
     }
@@ -153,23 +155,25 @@ pub fn normalize_to_e8(raw_price: i128, src_decimals: u32) -> Result<i128, Aegis
     }
 }
 
+/// The feed must describe itself as `<asset_symbol>/...`.
 fn check_chainlink_description(env: &Env, asset_symbol: &Symbol, desc: &String) -> bool {
     let len = desc.len() as usize;
-    if len == 0 || len > 64 {
+    if len > 64 {
         return false;
     }
     let mut buf = [0u8; 64];
     desc.copy_into_slice(&mut buf[..len]);
-    if *asset_symbol == Symbol::new(env, "USDC") {
-        return len >= 5 && &buf[..5] == b"USDC/";
-    }
-    if *asset_symbol == Symbol::new(env, "XLM") {
-        return len >= 4 && &buf[..4] == b"XLM/";
-    }
-    if *asset_symbol == Symbol::new(env, "BTC") {
-        return len >= 4 && &buf[..4] == b"BTC/";
-    }
-    true
+
+    // A symbol's XDR is a 4-byte type tag, a 4-byte length, then its characters.
+    let xdr = asset_symbol.clone().to_xdr(env);
+    let Some(sym_len) = xdr.get(7).map(u32::from) else {
+        return false;
+    };
+    let n = sym_len as usize;
+    n > 0
+        && len > n
+        && buf[n] == b'/'
+        && (0..sym_len).all(|i| xdr.get(8 + i) == Some(buf[i as usize]))
 }
 
 pub fn read_normalized_feed(
@@ -241,7 +245,7 @@ pub fn read_normalized_feed(
 }
 
 /// Evaluates timestamp validity (including future clock-skew rejection), staleness,
-/// and max bps spread across two distinct feeds, returning `(p1_e8, p2_e8, bps_spread)`.
+/// max bps spread across two distinct feeds, and the absolute price band, returning `(p1_e8, p2_e8, bps_spread)`.
 pub fn evaluate_oracle_guard(
     env: &Env,
     is_demo_fault_only: bool,
@@ -283,6 +287,9 @@ pub fn evaluate_oracle_guard(
     let bps_u32 = u32::try_from(bps_i128).map_err(|_| AegisError::ErrOracleSpreadExceeded)?;
     if bps_u32 > policy.max_bps_spread {
         return Err(AegisError::ErrOracleSpreadExceeded);
+    }
+    if min_p < policy.min_price_e8 || p1.max(p2) > policy.max_price_e8 {
+        return Err(AegisError::ErrOraclePriceOutOfBand);
     }
 
     Ok((p1, p2, bps_u32))

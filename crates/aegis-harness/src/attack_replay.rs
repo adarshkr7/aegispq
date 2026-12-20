@@ -17,16 +17,23 @@ use aegis_vault::state::{
     OracleFeedSpec, OracleGuardPolicy,
 };
 use aegis_vault::{AegisVault, AegisVaultClient};
-use fleet_beacon::{BeaconError, FleetBeacon, FleetBeaconClient};
+use fleet_beacon::{BeaconError, DispatchOutcome, DispatchResult, FleetBeacon, FleetBeaconClient};
 use mock_fault_oracle::{MockFaultOracle, MockFaultOracleClient};
 
 use crate::crypto_helper::DemoSignerBundle;
 use crate::test_doubles::{
     MockCctpMessenger, MockChainlinkProxy, MockChainlinkProxyClient, MockChannelFactory,
-    MockChannelFactoryClient, MockOneWayChannel, MockOneWayChannelClient, MockReflectorOracle,
-    MockReflectorOracleClient,
+    MockChannelFactoryClient, MockManagedVault, MockOneWayChannel, MockOneWayChannelClient,
+    MockReflectorOracle, MockReflectorOracleClient,
 };
 use ed25519_dalek::Signer;
+
+fn count_upgraded(outcomes: &soroban_sdk::Vec<DispatchOutcome>) -> usize {
+    outcomes
+        .iter()
+        .filter(|o| o.result == DispatchResult::Upgraded)
+        .count()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AlgorithmBenchmark {
@@ -410,8 +417,8 @@ pub fn run_offline_verification_suite() -> OfflineReport {
         });
 
         let admin = Address::generate(&env);
-        let v1 = Address::generate(&env);
-        let v2 = Address::generate(&env);
+        let v1 = env.register(MockManagedVault, ());
+        let v2 = env.register(MockManagedVault, ());
         let beacon_id = env.register(FleetBeacon, ());
         let beacon = FleetBeaconClient::new(&env, &beacon_id);
 
@@ -424,13 +431,13 @@ pub fn run_offline_verification_suite() -> OfflineReport {
         let next_ver = beacon.queue_fleet_upgrade(&w2, &20u32);
         let targets = vec![&env, v1.clone(), v2.clone()];
 
-        let early = beacon.try_activate_fleet_upgrade(&targets);
+        let early = beacon.try_dispatch_vault_upgrades(&targets);
         beacon.veto_or_pin_vault(&v2, &next_ver, &Some(w1.clone()));
 
         env.ledger().with_mut(|l| {
             l.sequence_number = 125;
         });
-        let upgraded_cnt = beacon.activate_fleet_upgrade(&targets);
+        let upgraded_cnt = count_upgraded(&beacon.dispatch_vault_upgrades(&targets));
         let s1 = beacon.get_vault_state(&v1);
         let s2 = beacon.get_vault_state(&v2);
 
@@ -440,9 +447,9 @@ pub fn run_offline_verification_suite() -> OfflineReport {
             passed: early == Err(Ok(BeaconError::ErrTimelockActive))
                 && upgraded_cnt == 1
                 && s1.effective_version == 2
-                && s2.effective_version == 1,
+                && s2.effective_version == 0,
             cases_verified: 1,
-            detail: "Premature activation blocked (ERR_TIMELOCK_ACTIVE 5); v1 upgraded to v2 while vetoed v2 stayed pinned at v1".to_string(),
+            detail: "Premature activation blocked (ERR_TIMELOCK_ACTIVE 5); v1 upgraded to v2 while the vetoed vault was not called".to_string(),
         });
     }
 
@@ -627,6 +634,8 @@ pub fn run_offline_verification_suite() -> OfflineReport {
             },
             max_staleness_secs: 300,
             max_bps_spread: 150,
+            min_price_e8: 97_000_000,
+            max_price_e8: 103_000_000,
             enabled: true,
         });
 
@@ -737,6 +746,8 @@ pub fn run_offline_verification_suite() -> OfflineReport {
             },
             max_staleness_secs: 300,
             max_bps_spread: 150,
+            min_price_e8: 97_000_000,
+            max_price_e8: 103_000_000,
             enabled: true,
         });
 
@@ -1250,8 +1261,8 @@ mod tests {
             });
 
             let admin = Address::generate(&env);
-            let v1 = Address::generate(&env);
-            let v2 = Address::generate(&env);
+            let v1 = env.register(MockManagedVault, ());
+            let v2 = env.register(MockManagedVault, ());
             let beacon_id = env.register(FleetBeacon, ());
             let beacon = FleetBeaconClient::new(&env, &beacon_id);
 
@@ -1268,7 +1279,7 @@ mod tests {
                 l.sequence_number = start_seq + delay - 1;
             });
             prop_assert_eq!(
-                beacon.try_activate_fleet_upgrade(&targets),
+                beacon.try_dispatch_vault_upgrades(&targets),
                 Err(Ok(BeaconError::ErrTimelockActive))
             );
 
@@ -1282,15 +1293,15 @@ mod tests {
             env.ledger().with_mut(|l| {
                 l.sequence_number = start_seq + delay;
             });
-            let upgraded = beacon.activate_fleet_upgrade(&targets);
-            let expected = (if pause_first { 0u32 } else { 1u32 })
-                + (if veto_second { 0u32 } else { 1u32 });
+            let upgraded = count_upgraded(&beacon.dispatch_vault_upgrades(&targets));
+            let expected = (if pause_first { 0 } else { 1 })
+                + (if veto_second { 0 } else { 1 });
             prop_assert_eq!(upgraded, expected);
 
             let s1 = beacon.get_vault_state(&v1);
             let s2 = beacon.get_vault_state(&v2);
-            prop_assert_eq!(s1.effective_version, if pause_first { 1 } else { 2 });
-            prop_assert_eq!(s2.effective_version, if veto_second { 1 } else { 2 });
+            prop_assert_eq!(s1.effective_version, if pause_first { 0 } else { 2 });
+            prop_assert_eq!(s2.effective_version, if veto_second { 0 } else { 2 });
         }
     }
 }
