@@ -1,5 +1,5 @@
 {
-  "channel": "CDODW7XCA43XRIJYCZTORVXNTC5526L3KF4BX6HTIU3FXKUWF7QBSQAQ",
+  "channel": "CBRTINYA2MIBYX63B5FMN7A2RMHWRTG2PFNNRNACFYJOJT3TJ64C2CFV",
   "serverUrl": "http://127.0.0.1:3418",
   "chunksRequested": 5,
   "chunksPaid": 5,
@@ -9,8 +9,8 @@
   "withdrawnStroops": "5000",
   "channelRemainingBalanceStroops": "0",
   "refundedToVaultStroops": "95000",
-  "closeTxHash": "22faee098486765e0401d4333289eaa9ae9a64a4f345d41ae39bcfff4990046b",
+  "closeTxHash": "b24461a70fa38bec48a3c0055330e83677a027ebff6f587190b56f0deb533c95",
   "streamSource": "deterministic-local-fallback",
   "stoppedReason": "completed",
-  "elapsedMs": 37467
+  "elapsedMs": 85802
 }

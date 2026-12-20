@@ -17,7 +17,7 @@
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { contract, Keypair } from '@stellar/stellar-sdk';
+import { Keypair } from '@stellar/stellar-sdk';
 import { authDigest, TAG_ACTION } from '../sdk/digest.js';
 import { Network, toHex } from '../sdk/network.js';
 import { ALG_ED25519, ALG_MLDSA65, HybridQuorum, type SignedLegs } from '../sdk/quorum.js';
@@ -159,8 +159,7 @@ async function openVault(id: string): Promise<{ vault: AegisVault; source: Keypa
   const secret = process.env.AEGIS_SOURCE_SECRET;
   if (!secret) throw new Error('Set AEGIS_SOURCE_SECRET to the account that pays the fee');
   const network = new Network(process.env.SOROBAN_RPC_URL);
-  const spec = contract.Spec.fromWasm(await network.server.getContractWasmByContractId(id));
-  return { vault: new AegisVault(network, id, spec), source: Keypair.fromSecret(secret) };
+  return { vault: new AegisVault(network, id, await network.contractSpec(id)), source: Keypair.fromSecret(secret) };
 }
 
 async function main([command, target, fn, json]: string[]): Promise<void> {

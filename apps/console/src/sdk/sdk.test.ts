@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import test from 'node:test';
-import { hash, Networks, xdr } from '@stellar/stellar-sdk';
+import { hash, Keypair, Networks, Operation, rpc, xdr } from '@stellar/stellar-sdk';
 import { parseAction } from '../cli/actions.js';
 import {
   authDigest,
@@ -12,7 +14,7 @@ import {
   TAG_CHECK_AUTH,
 } from './digest.js';
 import { CallRejected, parseRejection, VAULT_ERRORS } from './errors.js';
-import { toHex, withRetry } from './network.js';
+import { Network, toHex, withRetry } from './network.js';
 import { ED25519_ONLY, HybridQuorum } from './quorum.js';
 
 // Golden values returned by a deployed vault's `compute_*` view functions on testnet.
@@ -193,4 +195,30 @@ test('dropped requests are retried, refusals are not', async () => {
   };
   await assert.rejects(withRetry(notFound, 1));
   assert.equal(calls, 1);
+});
+
+test('a dropped connection while loading an account is retried, not reported as a missing account', async (t) => {
+  const methods: string[] = [];
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => (body += chunk));
+    req.on('end', () => {
+      const { id, method } = JSON.parse(body);
+      methods.push(method);
+      if (methods.length === 1) return void res.destroy();
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ jsonrpc: '2.0', id, result: { entries: [], latestLedger: 1 } }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+
+  const { port } = server.address() as AddressInfo;
+  const network = new Network();
+  const local = new rpc.Server(`http://127.0.0.1:${port}`, { allowHttp: true });
+  Object.assign(network, { server: local });
+  const source = Keypair.random();
+  const op = Operation.bumpSequence({ bumpTo: '0' });
+  await assert.rejects(network.submit(op, source), /Account not found/);
+  assert.deepEqual(methods, ['getLedgerEntries', 'getLedgerEntries']);
 });

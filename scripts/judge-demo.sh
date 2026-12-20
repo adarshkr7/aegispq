@@ -304,7 +304,12 @@ if ! OPEN_RAW=$(stellar contract invoke --id "$VAULT_1_ID" --source-account aegi
   echo "$OPEN_RAW" >&2
   exit 1
 fi
-MPP_CHANNEL_ID=$(echo "$OPEN_RAW" | grep -oE '"C[A-Z0-9]{55}"' | tail -n1 | tr -d '"' || echo "$OPEN_RAW" | grep -oE 'C[A-Z0-9]{55}' | tail -n1)
+MPP_CHANNEL_ID=$(echo "$OPEN_RAW" | grep -oE '"C[A-Z0-9]{55}"' | tail -n1 | tr -d '"' || echo "$OPEN_RAW" | grep -oE 'C[A-Z0-9]{55}' | tail -n1 || true)
+if [[ -z "$MPP_CHANNEL_ID" ]]; then
+  # The reply was lost but the transaction went through, so ask the vault which channel it opened.
+  MPP_CHANNEL_ID=$(stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=no -- get_channel_policy \
+    | node -e 'console.log(JSON.parse(require("fs").readFileSync(0,"utf8")).active_channel)')
+fi
 MPP_OPEN_TX=$(extract_tx "$OPEN_RAW")
 echo "      Opened one-way-channel: $MPP_CHANNEL_ID (tx: $MPP_OPEN_TX)"
 

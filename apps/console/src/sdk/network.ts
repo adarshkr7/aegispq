@@ -1,4 +1,5 @@
 import {
+  Account,
   Address,
   authorizeEntry,
   BASE_FEE,
@@ -190,14 +191,35 @@ export class Network {
   }
 
   async #simulateOp(op: xdr.Operation, source: string) {
-    const account = await withRetry(() => this.server.getAccount(source));
+    const account = await this.#account(source);
     const draft = this.#build(op, account);
     const sim = await withRetry(() => this.server.simulateTransaction(draft));
     if (rpc.Api.isSimulationError(sim)) throw new CallRejected(sim.error, sim.events);
     return { draft, sim };
   }
 
-  #build(op: xdr.Operation, account: Awaited<ReturnType<rpc.Server['getAccount']>>) {
+  /**
+   * Loads an account's sequence number. `Server.getAccount` is not used because it reports every
+   * failure, including a dropped connection, as "Account not found".
+   */
+  async #account(address: string): Promise<Account> {
+    const key = xdr.LedgerKey.account(
+      new xdr.LedgerKeyAccount({ accountId: Keypair.fromPublicKey(address).xdrPublicKey() }),
+    );
+    const { entries } = await withRetry(() => this.server.getLedgerEntries(key));
+    const entry = entries[0]?.val;
+    if (entry?.type !== 'account') throw new Error(`Account not found: ${address}`);
+    return new Account(address, entry.account.seqNum.toString());
+  }
+
+  /** Reads the interface of a deployed contract from its code. */
+  async contractSpec(contractId: string): Promise<contract.Spec> {
+    return contract.Spec.fromWasm(
+      await withRetry(() => this.server.getContractWasmByContractId(contractId)),
+    );
+  }
+
+  #build(op: xdr.Operation, account: Account) {
     return new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: this.passphrase })
       .addOperation(op)
       .setTimeout(TX_TIMEOUT_SECS)

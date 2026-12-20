@@ -24,7 +24,7 @@ Rust 1.92+ with the `wasm32v1-none` target (pinned in `rust-toolchain.toml`).
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace                          # 42 tests
-(cd apps/console && npm ci && npm test && npm run build)   # 10 tests
+(cd apps/console && npm ci && npm test && npm run build)   # 11 tests
 (cd apps/mpp-proxy && npm ci && npm test)       # 5 tests
 ```
 
@@ -34,9 +34,9 @@ cargo test --workspace                          # 42 tests
 | `aegis-harness/tests/hardening_invariants.rs` | 12 | One regression test per weakness fixed from [TODO.md](./TODO.md) |
 | `aegis-harness/tests/digest_vectors.rs` | 1 | The contract and the TypeScript signer compute the same digests |
 | `aegis-harness/tests/upgrade_invariants.rs` | 10 | Action binding, bucket ledgers, rolling limits, oracles, channels, CCTP, archival |
-| `aegis-harness` unit tests | 8 | Seeded property tests for downgrade, replay, oversize payloads, veto and split drains |
-| `aegis-vault`, `fleet-beacon` unit tests | 6 | Contract basics and the ML-DSA cost benchmark |
-| `apps/console` | 10 | Digests match a deployed vault and the vectors shared with Rust; the signer refuses incomplete actions; error table matches `error.rs` |
+| `aegis-harness` unit tests | 8 | Seeded property tests for downgrade, replay, oversize payloads and veto; the ML-DSA cost benchmark |
+| `aegis-vault`, `fleet-beacon` unit tests | 6 | Contract basics |
+| `apps/console` | 11 | Digests match a deployed vault and the vectors shared with Rust; the signer refuses incomplete actions; error table matches `error.rs`; dropped connections are retried |
 | `apps/mpp-proxy` | 5 | HTTP 402 flow, restart recovery, concurrent writers, body size limit |
 
 The harness normally runs the contracts as native Rust. To run the same 36 tests against the compiled files the demo deploys:
@@ -51,11 +51,13 @@ CI does this too, after checking that those files match the source (`scripts/bui
 
 ## The maintained testnet deployment
 
-`deployments/testnet.json` records an older build of the contract, from before the changes in [TODO.md](./TODO.md): a longer-lived vault that also exercises AI channels, CCTP and the price guard with testnet USDC. Its quorum key is private, so `./scripts/judge-demo.sh --testnet` works only for its maintainers. Check its evidence through the explorer links in the README, or read it directly:
+`deployments/testnet.json` records a longer-lived vault that also exercises AI channels, CCTP and the price guard with testnet USDC. Its quorum key is private, so `./scripts/judge-demo.sh --testnet` works only for its maintainers. Check its evidence through the explorer links in the README, or read it directly:
 
 ```bash
 VAULT=$(node -p "require('./deployments/testnet.json').vault_1_id")
 stellar contract invoke --id $VAULT --network testnet --source <any-funded-account> --send=no -- is_governance_sealed
+stellar contract fetch --id $VAULT --network testnet | sha256sum   # matches the next line
+sha256sum apps/console/public/wasm/aegis_vault.wasm
 ```
 
 ### Running your own

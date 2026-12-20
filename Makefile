@@ -14,7 +14,7 @@ lint:
 	cargo clippy --workspace --all-targets -- -D warnings
 
 bench:
-	cargo test -p aegis-vault bench_mldsa_footprint -- --nocapture
+	cargo test -p aegis-harness bench_mldsa_footprint -- --nocapture
 
 deploy-testnet:
 	./scripts/deploy-testnet.sh
