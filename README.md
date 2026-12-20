@@ -2,7 +2,7 @@
 
 **A Stellar treasury that keeps working after Ed25519 is broken.**
 
-Every Stellar account is protected by Ed25519, which a large quantum computer could forge. AegisPQ is a smart-contract vault where a payment, a new signing key or a code upgrade needs **two** signatures: Ed25519 and ML-DSA-65, the post-quantum standard that Protocol 30 can verify natively (CAP-87). Breaking one is not enough.
+Every Stellar account is protected by Ed25519, which a large quantum computer could forge. AegisPQ is a smart-contract vault where a payment, a new signing key or a code upgrade needs **two** signatures: Ed25519 and ML-DSA-65, the post-quantum standard that Protocol 30 can verify natively (CAP-87). Breaking one is not enough. It is built for asset issuers, foundations and DAOs that hold reserves for years.
 
 **[Try it in your browser](https://adarshkr7.github.io/aegispq/)**: open your own testnet vault and try to rob it. No wallet needed.
 
@@ -37,10 +37,22 @@ The deployment, sealing and payment are real testnet transactions. The attacks a
 
 ## Who it is for
 
-- **Treasuries that hold funds for years**: DAOs, foundations, asset issuers. An Ed25519 public key is visible on-chain from the first day, so an account that will matter in ten years needs a migration path before a quantum computer exists, not after.
-- **Teams giving AI agents money.** An agent gets a small, expiring allowance in its own bucket. Larger amounts need the quorum. A compromised agent can lose its allowance, not the treasury.
+**Asset issuers, foundations and DAOs that keep a reserve on Stellar for years.** They have the most to lose from a forged signature and the least freedom to react late: the funds belong to others, and moving them takes approvals.
 
-A team adopts it by deploying a vault, moving funds into it, and sealing it. Nothing changes for the people they pay.
+**Why now.** A Stellar account's Ed25519 public key is public from its first day, so an attacker with a quantum computer needs nothing else. NIST's final transition report [deprecates EdDSA after 2030 and disallows it after 2035](https://csrc.nist.gov/pubs/ir/8547/final) (Table 2). Meanwhile the value at stake is growing: tokenized real-world assets on Stellar reached [$4.1 billion in September 2026](https://stellar.org/blog/foundation-news/q3-2026-the-rail-put-to-work), over six times the year before.
+
+**Why not wait for post-quantum accounts?** Stellar is [targeting Q1 2027](https://stellar.org/blog/foundation-news/stellars-quantum-preparedness-update) for ML-DSA signers on ordinary accounts. If one account with a stronger key is all you need, use that. A treasury also has to control what a valid key can do:
+
+| | Stellar multisig today | Post-quantum accounts (planned) | AegisPQ (testnet) |
+|---|---|---|---|
+| Payments need a post-quantum signature | No | Yes | Yes |
+| Limit per payment and over time | No | Not announced | Yes |
+| Separate, freezable budgets | Needs separate accounts | Not announced | Yes |
+| Capped allowance for an AI agent | No | Not announced | Yes |
+
+The two fit together: once they ship, a post-quantum account could pay the vault's fees, which rely on Ed25519 today.
+
+**How a team adopts it.** Deploy a vault, set its limits, move part of the reserve in, and seal it. Day-to-day accounts stay as they are, and nothing changes for the people being paid. The same vault can later fund AI agents: each gets a small, expiring allowance, so a compromised agent can lose its allowance but not the reserve.
 
 ## How it works
 
