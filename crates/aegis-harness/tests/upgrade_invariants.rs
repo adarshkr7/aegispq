@@ -9,22 +9,25 @@ use soroban_sdk::{
     token::{Client as TokenClient, StellarAssetClient as TokenAdminClient},
     vec,
     xdr::ToXdr,
-    Address, Bytes, BytesN, Env, IntoVal, MuxedAddress, String as SdkString, Symbol,
+    Address, Bytes, BytesN, ContractExecutable, Env, IntoVal, MuxedAddress, String as SdkString,
+    Symbol,
 };
 
 use aegis_harness::crypto_helper::DemoSignerBundle;
+use aegis_harness::deploy::{deploy_beacon, deploy_vault, vault_wasm};
 use aegis_harness::test_doubles::{
     MockCctpForwarder, MockCctpForwarderClient, MockCctpMessenger, MockCctpMessengerClient,
     MockChainlinkProxy, MockChainlinkProxyClient, MockChannelFactory, MockChannelFactoryClient,
-    MockOneWayChannel, MockOneWayChannelClient, MockReflectorOracle, MockReflectorOracleClient,
+    MockManagedVault, MockOneWayChannel, MockOneWayChannelClient, MockReflectorOracle,
+    MockReflectorOracleClient,
 };
 use aegis_vault::error::AegisError;
 use aegis_vault::state::{
     AlgId, BridgeRail, CrossChainPolicy, DataKey, HybridSignature, MigrationMode, OracleFeedKind,
     OracleFeedSpec, OracleGuardPolicy,
 };
-use aegis_vault::{AegisVault, AegisVaultClient};
-use fleet_beacon::{BeaconKey, FleetBeacon, FleetBeaconClient};
+use aegis_vault::AegisVaultClient;
+use fleet_beacon::{BeaconKey, FleetBeaconClient};
 
 fn fast_env() -> Env {
     Env::new_with_config(EnvTestConfig {
@@ -60,29 +63,26 @@ fn setup_hybrid_vault<'a>(seed: u8, mint_amount: i128, is_demo_fault_only: bool)
     let token_id = sac.address();
     let token = TokenClient::new(&env, &token_id);
 
-    let beacon_id = env.register(FleetBeacon, ());
-    let beacon = FleetBeaconClient::new(&env, &beacon_id);
     let w1 = BytesN::from_array(&env, &[1u8; 32]);
-    beacon.init_beacon(&admin, &w1, &20u32);
-
-    let vault_id = env.register(AegisVault, ());
+    let beacon_id = deploy_beacon(&env, &admin, &w1, 20);
+    let beacon = FleetBeaconClient::new(&env, &beacon_id);
+    let vault_id = deploy_vault(
+        &env,
+        None,
+        &admin,
+        &bundle.ed25519_pk(&env),
+        AlgId::MlDsa44,
+        &bundle.mldsa_pk(&env, AlgId::MlDsa44),
+        &beacon_id,
+        2_000_000_000,
+        20,
+        is_demo_fault_only,
+    );
     let vault = AegisVaultClient::new(&env, &vault_id);
     beacon.register_vault(&vault_id);
-
     if mint_amount > 0 {
         TokenAdminClient::new(&env, &token_id).mint(&vault_id, &mint_amount);
     }
-
-    vault.init_policy(
-        &admin,
-        &bundle.ed25519_pk(&env),
-        &AlgId::MlDsa44,
-        &bundle.mldsa_pk(&env, AlgId::MlDsa44),
-        &beacon_id,
-        &2_000_000_000u64,
-        &20u32,
-        &is_demo_fault_only,
-    );
     vault.advance_mode(&MigrationMode::HybridEnforced);
 
     HarnessCtx {
@@ -2248,91 +2248,45 @@ fn inv_p2_real_soroban_auth_without_mock_all_auths() {
     let sac = env.register_stellar_asset_contract_v2(admin.clone());
     let token_id = sac.address();
 
-    let beacon_id = env.register(FleetBeacon, ());
-    let beacon = FleetBeaconClient::new(&env, &beacon_id);
-    let w1 = BytesN::from_array(&env, &[1u8; 32]);
-    beacon
-        .mock_auths(&[MockAuth {
-            address: &admin,
-            invoke: &MockAuthInvoke {
-                contract: &beacon_id,
-                fn_name: "init_beacon",
-                args: (&admin, &w1, &10u32).into_val(&env),
-                sub_invokes: &[],
-            },
-        }])
-        .init_beacon(&admin, &w1, &10u32);
-
-    let vault_id = env.register(AegisVault, ());
-    let vault = AegisVaultClient::new(&env, &vault_id);
-
+    // Deploying a vault in someone's name needs that person's authorization. This goes through the
+    // host's own deployment, because `env.register` does not enforce authorization.
     let ed_pk = bundle.ed25519_pk(&env);
     let pq_pk = bundle.mldsa_pk(&env, AlgId::MlDsa44);
-
-    // Attacker trying to init_policy pretending to be admin without admin auth FAILS
-    assert!(vault
-        .mock_auths(&[MockAuth {
-            address: &attacker,
+    let args = (
+        &admin,
+        &ed_pk,
+        AlgId::MlDsa44,
+        &pq_pk,
+        &depositor, // any address will do as the beacon here
+        2_000_000_000u64,
+        10u32,
+        false,
+    );
+    env.cost_estimate().budget().reset_unlimited();
+    let wasm_hash = env.deployer().upload_contract_wasm(vault_wasm().as_slice());
+    let factory = env.register(MockManagedVault, ());
+    let salt = BytesN::from_array(&env, &[1u8; 32]);
+    let deployer = || env.deployer().with_address(factory.clone(), salt.clone());
+    let vault_id = deployer().deployed_address();
+    let deploy_as = |signer: &Address| {
+        env.mock_auths(&[MockAuth {
+            address: signer,
             invoke: &MockAuthInvoke {
                 contract: &vault_id,
-                fn_name: "init_policy",
-                args: (
-                    &admin,
-                    &ed_pk,
-                    &AlgId::MlDsa44,
-                    &pq_pk,
-                    &beacon_id,
-                    &2_000_000_000u64,
-                    &10u32,
-                    &false
-                )
-                    .into_val(&env),
+                fn_name: "__constructor",
+                args: args.into_val(&env),
                 sub_invokes: &[],
             },
-        }])
-        .try_init_policy(
-            &admin,
-            &ed_pk,
-            &AlgId::MlDsa44,
-            &pq_pk,
-            &beacon_id,
-            &2_000_000_000u64,
-            &10u32,
-            &false,
-        )
-        .is_err());
-
-    // Real admin auth succeeds on init_policy
-    vault
-        .mock_auths(&[MockAuth {
-            address: &admin,
-            invoke: &MockAuthInvoke {
-                contract: &vault_id,
-                fn_name: "init_policy",
-                args: (
-                    &admin,
-                    &ed_pk,
-                    &AlgId::MlDsa44,
-                    &pq_pk,
-                    &beacon_id,
-                    &2_000_000_000u64,
-                    &10u32,
-                    &false,
-                )
-                    .into_val(&env),
-                sub_invokes: &[],
-            },
-        }])
-        .init_policy(
-            &admin,
-            &ed_pk,
-            &AlgId::MlDsa44,
-            &pq_pk,
-            &beacon_id,
-            &2_000_000_000u64,
-            &10u32,
-            &false,
-        );
+        }]);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            env.as_contract(&factory, || {
+                deployer().deploy_contract(ContractExecutable::Wasm(wasm_hash.clone()), args);
+            })
+        }))
+    };
+    assert!(deploy_as(&attacker).is_err());
+    assert!(deploy_as(&admin).is_ok());
+    let vault = AegisVaultClient::new(&env, &vault_id);
 
     // Non-admin cannot configure bucket or oracle guard
     assert!(vault

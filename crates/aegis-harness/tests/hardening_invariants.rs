@@ -454,7 +454,7 @@ fn inv_muxed_recipient_id_reaches_the_token() {
     assert_eq!(
         ctx.vault.try_execute_spend(
             &token,
-            &MuxedAddress::new(custodian, 998),
+            MuxedAddress::new(custodian, 998),
             &101u64,
             &10i128,
             &sig

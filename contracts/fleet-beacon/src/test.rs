@@ -65,12 +65,10 @@ fn test_fleet_beacon_timelock_pause_and_veto() {
     let v2 = env.register(MockManagedVault, ());
     let v3 = env.register(MockManagedVault, ());
 
-    let beacon_id = env.register(FleetBeacon, ());
-    let beacon = FleetBeaconClient::new(&env, &beacon_id);
-
     let w1 = BytesN::from_array(&env, &[1u8; 32]);
     let w2 = BytesN::from_array(&env, &[2u8; 32]);
-    beacon.init_beacon(&admin, &w1, &15u32);
+    let beacon_id = env.register(FleetBeacon, (&admin, &w1, 15u32));
+    let beacon = FleetBeaconClient::new(&env, &beacon_id);
     beacon.register_vault(&v1);
     assert_eq!(
         beacon.try_register_vault(&v1),
@@ -159,12 +157,11 @@ fn test_fleet_beacon_dispatch_vault_upgrades_end_to_end() {
     let v1 = MockManagedVaultClient::new(&env, &v1_id);
     let v2 = MockManagedVaultClient::new(&env, &v2_id);
 
-    let beacon_id = env.register(FleetBeacon, ());
-    let beacon = FleetBeaconClient::new(&env, &beacon_id);
     let w1 = BytesN::from_array(&env, &[1u8; 32]);
     let w2 = BytesN::from_array(&env, &[2u8; 32]);
 
-    beacon.init_beacon(&admin, &w1, &10u32);
+    let beacon_id = env.register(FleetBeacon, (&admin, &w1, 10u32));
+    let beacon = FleetBeaconClient::new(&env, &beacon_id);
     beacon.register_vault(&v1_id);
     beacon.register_vault(&v2_id);
 
@@ -196,22 +193,21 @@ fn test_fleet_beacon_requires_real_admin_auth() {
     let admin = Address::generate(&env);
     let attacker = Address::generate(&env);
     let vault = Address::generate(&env);
-    let beacon_id = env.register(FleetBeacon, ());
-    let beacon = FleetBeaconClient::new(&env, &beacon_id);
     let w1 = BytesN::from_array(&env, &[1u8; 32]);
     let w2 = BytesN::from_array(&env, &[2u8; 32]);
 
-    beacon
-        .mock_auths(&[MockAuth {
-            address: &admin,
-            invoke: &MockAuthInvoke {
-                contract: &beacon_id,
-                fn_name: "init_beacon",
-                args: (&admin, &w1, &10u32).into_val(&env),
-                sub_invokes: &[],
-            },
-        }])
-        .init_beacon(&admin, &w1, &10u32);
+    let beacon_id = Address::generate(&env);
+    env.mock_auths(&[MockAuth {
+        address: &admin,
+        invoke: &MockAuthInvoke {
+            contract: &beacon_id,
+            fn_name: "__constructor",
+            args: (&admin, &w1, 10u32).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    env.register_at(&beacon_id, FleetBeacon, (&admin, &w1, 10u32));
+    let beacon = FleetBeaconClient::new(&env, &beacon_id);
 
     // Attacker cannot register vault or dispatch an upgrade
     assert!(beacon

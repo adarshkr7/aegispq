@@ -75,33 +75,20 @@ fn test_vault_monotonic_migration_sunset_and_slh_stub() {
     let admin = Address::generate(&env);
     let beacon = env.register(StubFleetBeacon, ());
 
-    let vault_id = env.register(AegisVault, ());
-    let client = AegisVaultClient::new(&env, &vault_id);
-
-    client.init_policy(
-        &admin,
-        &ed_pk,
-        &AlgId::MlDsa65,
-        &pq_pk,
-        &beacon,
-        &5_000u64,
-        &10u32,
-        &false,
-    );
-
-    assert_eq!(
-        client.try_init_policy(
+    let vault_id = env.register(
+        AegisVault,
+        (
             &admin,
             &ed_pk,
-            &AlgId::MlDsa65,
+            AlgId::MlDsa65,
             &pq_pk,
             &beacon,
-            &5_000u64,
-            &10u32,
-            &false,
+            5_000u64,
+            10u32,
+            false,
         ),
-        Err(Ok(AegisError::AlreadyInitialized))
     );
+    let client = AegisVaultClient::new(&env, &vault_id);
 
     // The host cannot verify SLH-DSA, so such a key could never prove possession.
     let slh_key = Bytes::from_slice(&env, &[1u8; 32]);
@@ -151,20 +138,21 @@ fn test_vault_spend_and_cap_enforcement() {
     let token_id = sac.address();
     let token_client = TokenClient::new(&env, &token_id);
 
-    let vault_id = env.register(AegisVault, ());
+    let vault_id = env.register(
+        AegisVault,
+        (
+            &admin,
+            &ed_pk,
+            AlgId::MlDsa65,
+            &pq_pk,
+            &beacon,
+            9_999_999u64,
+            10u32,
+            false,
+        ),
+    );
     let client = AegisVaultClient::new(&env, &vault_id);
     TokenAdminClient::new(&env, &token_id).mint(&vault_id, &5_000i128);
-
-    client.init_policy(
-        &admin,
-        &ed_pk,
-        &AlgId::MlDsa65,
-        &pq_pk,
-        &beacon,
-        &9_999_999u64,
-        &10u32,
-        &false,
-    );
     client.advance_mode(&MigrationMode::HybridEnforced);
     client.configure_bucket(&101u64, &token_id, &600i128, &1_000i128, &17_280u32, &false);
 

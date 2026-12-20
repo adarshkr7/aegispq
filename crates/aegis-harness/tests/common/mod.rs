@@ -12,9 +12,10 @@ use soroban_sdk::{
 };
 
 use aegis_harness::crypto_helper::DemoSignerBundle;
+use aegis_harness::deploy::{deploy_beacon, deploy_vault};
 use aegis_vault::state::{AlgId, MigrationMode, GOVERNANCE_MUX_ID};
-use aegis_vault::{AegisVault, AegisVaultClient};
-use fleet_beacon::{FleetBeacon, FleetBeaconClient};
+use aegis_vault::AegisVaultClient;
+use fleet_beacon::FleetBeaconClient;
 
 pub const ALG: AlgId = AlgId::MlDsa65;
 pub const VALID_UNTIL: u32 = 1_500;
@@ -32,6 +33,11 @@ pub struct Ctx<'a> {
 }
 
 pub fn setup<'a>() -> Ctx<'a> {
+    setup_at(None)
+}
+
+/// `at` pins the vault address.
+pub fn setup_at<'a>(at: Option<&str>) -> Ctx<'a> {
     let env = Env::new_with_config(EnvTestConfig {
         capture_snapshot_at_drop: false,
     });
@@ -41,23 +47,22 @@ pub fn setup<'a>() -> Ctx<'a> {
 
     let quorum = DemoSignerBundle::from_seed_byte(31);
     let admin = Address::generate(&env);
-    let beacon_id = env.register(FleetBeacon, ());
+    let beacon_id = deploy_beacon(&env, &admin, &BytesN::from_array(&env, &[1u8; 32]), 5);
     let beacon = FleetBeaconClient::new(&env, &beacon_id);
-    beacon.init_beacon(&admin, &BytesN::from_array(&env, &[1u8; 32]), &5u32);
-
-    let vault_id = env.register(AegisVault, ());
-    let vault = AegisVaultClient::new(&env, &vault_id);
-    beacon.register_vault(&vault_id);
-    vault.init_policy(
+    let vault_id = deploy_vault(
+        &env,
+        at.map(|id| Address::from_str(&env, id)).as_ref(),
         &admin,
         &quorum.ed25519_pk(&env),
-        &ALG,
+        ALG,
         &quorum.mldsa_pk(&env, ALG),
         &beacon_id,
-        &2_000_000_000u64,
-        &5u32,
-        &false,
+        2_000_000_000,
+        5,
+        false,
     );
+    let vault = AegisVaultClient::new(&env, &vault_id);
+    beacon.register_vault(&vault_id);
     let sac = env.register_stellar_asset_contract_v2(Address::generate(&env));
     sac.issuer().set_flag(IssuerFlags::RevocableFlag);
     sac.issuer().set_flag(IssuerFlags::ClawbackEnabledFlag);

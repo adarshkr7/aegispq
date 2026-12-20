@@ -16,11 +16,12 @@ use aegis_vault::state::{
     AlgId, BridgeRail, CrossChainPolicy, HybridSignature, MigrationMode, OracleFeedKind,
     OracleFeedSpec, OracleGuardPolicy,
 };
-use aegis_vault::{AegisVault, AegisVaultClient};
-use fleet_beacon::{BeaconError, DispatchOutcome, DispatchResult, FleetBeacon, FleetBeaconClient};
+use aegis_vault::AegisVaultClient;
+use fleet_beacon::{BeaconError, DispatchOutcome, DispatchResult, FleetBeaconClient};
 use mock_fault_oracle::{MockFaultOracle, MockFaultOracleClient};
 
 use crate::crypto_helper::DemoSignerBundle;
+use crate::deploy::{deploy_beacon, deploy_vault, deploy_vault_wasm};
 use crate::test_doubles::{
     MockCctpMessenger, MockChainlinkProxy, MockChainlinkProxyClient, MockChannelFactory,
     MockChannelFactoryClient, MockManagedVault, MockOneWayChannel, MockOneWayChannelClient,
@@ -70,23 +71,21 @@ fn setup_vault_and_beacon<'a>(
     is_demo_fault_only: bool,
 ) -> (Address, Address, AegisVaultClient<'a>, Address) {
     let admin = Address::generate(env);
-    let beacon_id = env.register(FleetBeacon, ());
-    let beacon = FleetBeaconClient::new(env, &beacon_id);
-    beacon.init_beacon(&admin, &BytesN::from_array(env, &[1u8; 32]), &10u32);
-
-    let vault_id = env.register(AegisVault, ());
-    let vault = AegisVaultClient::new(env, &vault_id);
-    beacon.register_vault(&vault_id);
-    vault.init_policy(
+    let beacon_id = deploy_beacon(env, &admin, &BytesN::from_array(env, &[1u8; 32]), 10);
+    let vault_id = deploy_vault(
+        env,
+        None,
         &admin,
         &bundle.ed25519_pk(env),
-        &alg,
+        alg,
         &bundle.mldsa_pk(env, alg),
         &beacon_id,
-        &2_000_000_000u64,
-        &10u32,
-        &is_demo_fault_only,
+        2_000_000_000,
+        10,
+        is_demo_fault_only,
     );
+    FleetBeaconClient::new(env, &beacon_id).register_vault(&vault_id);
+    let vault = AegisVaultClient::new(env, &vault_id);
     (admin, beacon_id, vault, vault_id)
 }
 
@@ -122,6 +121,8 @@ fn sign_spend_action(
     )
 }
 
+/// Costs of `execute_spend` in the compiled WASM. Native Rust would leave out the interpreter and
+/// report about a third less CPU.
 pub fn measure_mldsa_benchmarks() -> Vec<AlgorithmBenchmark> {
     let mut out = Vec::new();
     let specs = [
@@ -156,8 +157,23 @@ pub fn measure_mldsa_benchmarks() -> Vec<AlgorithmBenchmark> {
         let token_id = sac.address();
         let token_admin_client = TokenAdminClient::new(&env, &token_id);
 
-        let (_admin, _beacon_id, vault, vault_id) =
-            setup_vault_and_beacon(&env, &bundle, alg, false);
+        let admin = Address::generate(&env);
+        let beacon_id = deploy_beacon(&env, &admin, &BytesN::from_array(&env, &[1u8; 32]), 10);
+        let vault_id = deploy_vault_wasm(
+            &env,
+            (
+                &admin,
+                &bundle.ed25519_pk(&env),
+                alg,
+                &bundle.mldsa_pk(&env, alg),
+                &beacon_id,
+                2_000_000_000u64,
+                10u32,
+                false,
+            ),
+        );
+        FleetBeaconClient::new(&env, &beacon_id).register_vault(&vault_id);
+        let vault = AegisVaultClient::new(&env, &vault_id);
         vault.advance_mode(&MigrationMode::HybridEnforced);
         vault.configure_bucket(
             &101u64,
@@ -188,7 +204,7 @@ pub fn measure_mldsa_benchmarks() -> Vec<AlgorithmBenchmark> {
             true,
         );
 
-        // Measure default Soroban budget for full execute_spend (canonical action hash + domain hash + Ed25519 + ML-DSA + bucket balance + SAC transfer)
+        // Default transaction budget for full execute_spend (canonical action hash + domain hash + Ed25519 + ML-DSA + bucket balance + SAC transfer)
         env.cost_estimate().budget().reset_default();
         let res = vault.try_execute_spend(&token_id, &mux_recipient, &101u64, &500i128, &sig);
         let cpu = env.cost_estimate().budget().cpu_instruction_cost();
@@ -419,12 +435,10 @@ pub fn run_offline_verification_suite() -> OfflineReport {
         let admin = Address::generate(&env);
         let v1 = env.register(MockManagedVault, ());
         let v2 = env.register(MockManagedVault, ());
-        let beacon_id = env.register(FleetBeacon, ());
-        let beacon = FleetBeaconClient::new(&env, &beacon_id);
-
         let w1 = BytesN::from_array(&env, &[1u8; 32]);
         let w2 = BytesN::from_array(&env, &[2u8; 32]);
-        beacon.init_beacon(&admin, &w1, &20u32);
+        let beacon_id = deploy_beacon(&env, &admin, &w1, 20u32);
+        let beacon = FleetBeaconClient::new(&env, &beacon_id);
         beacon.register_vault(&v1);
         beacon.register_vault(&v2);
 
@@ -1263,12 +1277,10 @@ mod tests {
             let admin = Address::generate(&env);
             let v1 = env.register(MockManagedVault, ());
             let v2 = env.register(MockManagedVault, ());
-            let beacon_id = env.register(FleetBeacon, ());
-            let beacon = FleetBeaconClient::new(&env, &beacon_id);
-
             let w1 = BytesN::from_array(&env, &[1u8; 32]);
             let w2 = BytesN::from_array(&env, &[2u8; 32]);
-            beacon.init_beacon(&admin, &w1, &delay);
+            let beacon_id = deploy_beacon(&env, &admin, &w1, delay);
+            let beacon = FleetBeaconClient::new(&env, &beacon_id);
             beacon.register_vault(&v1);
             beacon.register_vault(&v2);
 

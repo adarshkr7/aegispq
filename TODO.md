@@ -16,8 +16,8 @@ Each item is ticked only once a test covers it.
 - [x] 9. The price guard checks an absolute price band
 
 ## Stronger evidence
-- [ ] 10. The benchmark measures the compiled WASM
-- [ ] 11. The harness also runs against the WASM, and CI checks the committed hashes
+- [x] 10. The benchmark measures the compiled WASM
+- [x] 11. The harness also runs against the WASM, and CI checks the committed hashes
 - [x] 12. `audit_rejected_attempt` and `execute_spend` share one validation path
-- [ ] 13. The operator CLI computes the digests it signs
-- [ ] 14. Contracts are initialised in a constructor
+- [x] 13. The operator CLI computes the digests it signs
+- [x] 14. Contracts are initialised in a constructor

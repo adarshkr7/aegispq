@@ -29,7 +29,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
       - uses: stellar/stellar-cli@v30.0.1
-      - run: stellar contract build --locked
+      # The console deploys the committed WASM, so it has to match the source.
+      - run: scripts/build-wasm.sh --check
+      - run: cargo test -p aegis-harness --locked
+        env:
+          AEGIS_WASM_DIR: ${{ github.workspace }}/apps/console/public/wasm
 
   node:
     runs-on: ubuntu-latest

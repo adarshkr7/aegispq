@@ -33,6 +33,7 @@ require_cmd() {
   fi
 }
 
+LEDGERS_PER_DAY=17280
 SESSION_TTL_LEDGERS=390000 # about 22 days; the vault allows at most 400000
 
 require_cmd stellar
@@ -173,13 +174,28 @@ invoke_and_record() {
   done
 }
 
+# The quorum is private to whoever runs this script; its seeds never enter the repository.
+[[ -f "$AEGIS_QUORUM_FILE" ]] || quorum init >/dev/null
+PUBLIC_KEYS=$(quorum public)
+ED_PK=$(json_field "$PUBLIC_KEYS" ed25519_pk)
+MLDSA_PK=$(json_field "$PUBLIC_KEYS" mldsa65_pk)
+SESSION_PK=$(json_field "$PUBLIC_KEYS" session_pk)
+
 echo "[4/9] Deploying ChannelFactory, MockFaultOracle, FleetBeacon, Vault #1, Vault #2, SAC..."
 CHANNEL_WASM_HASH=$(stellar contract upload --wasm "$CHANNEL_WASM" --source-account aegis-deployer --network testnet | tail -n1 | tr -d '"\r\n ')
 CHANNEL_FACTORY_ID=$(stellar contract deploy --wasm "$FACTORY_WASM" --source-account aegis-deployer --network testnet -- --admin "$ADMIN_ADDR" --wasm_hash "$CHANNEL_WASM_HASH" | tail -n1 | tr -d '"\r\n ')
 MOCK_FAULT_ORACLE_ID=$(stellar contract deploy --wasm "$MOCK_ORACLE_WASM" --source-account aegis-deployer --network testnet)
-FLEET_BEACON_ID=$(stellar contract deploy --wasm "$BEACON_WASM" --source-account aegis-deployer --network testnet)
-VAULT_1_ID=$(stellar contract deploy --wasm "$VAULT_WASM" --source-account aegis-deployer --network testnet)
-VAULT_2_ID=$(stellar contract deploy --wasm "$VAULT_WASM" --source-account aegis-deployer --network testnet)
+FLEET_BEACON_ID=$(stellar contract deploy --wasm "$BEACON_WASM" --source-account aegis-deployer --network testnet -- --admin "$ADMIN_ADDR" --initial_wasm_hash "$VAULT_WASM_HASH" --min_timelock_ledgers 5 | tail -n1 | tr -d '"\r\n ')
+
+# Vault #1 = live vault; Vault #2 = isolated mock-fault demo vault. The constructor sets the keys in
+# the deployment itself, so nobody can initialise a vault before we do.
+deploy_vault() {
+  stellar contract deploy --wasm "$VAULT_WASM" --source-account aegis-deployer --network testnet -- \
+    --admin "$ADMIN_ADDR" --ed25519_pk "$ED_PK" --mldsa_alg 3 --mldsa_pk "$MLDSA_PK" --fleet_beacon "$FLEET_BEACON_ID" \
+    --sunset_ts 1900000000 --timelock_ledgers 20 --is_demo_fault_only "$1" | tail -n1 | tr -d '"\r\n '
+}
+VAULT_1_ID=$(deploy_vault false)
+VAULT_2_ID=$(deploy_vault true)
 
 SAC_OUT=$(stellar contract asset deploy --asset "AEGISUSD:$ADMIN_ADDR" --source-account aegis-deployer --network testnet 2>&1 || true)
 TOKEN_ID=$(echo "$SAC_OUT" | grep -oE 'C[A-Z0-9]{55}' | tail -n1 || true)
@@ -195,35 +211,20 @@ echo "      Vault #2 (Demo): $VAULT_2_ID"
 echo "      SAC Token:       $TOKEN_ID"
 echo "      Testnet USDC:    $USDC_TOKEN_ID"
 
-echo "[5/9] Initializing FleetBeacon, MockFaultOracle, and Vaults #1 (Live) / #2 (Isolated Fault Demo)..."
+echo "[5/9] Initializing MockFaultOracle and registering both vaults with the FleetBeacon..."
 ZERO_HASH="0000000000000000000000000000000000000000000000000000000000000000"
-# The quorum is private to whoever runs this script; its seeds never enter the repository.
-[[ -f "$AEGIS_QUORUM_FILE" ]] || quorum init >/dev/null
-PUBLIC_KEYS=$(quorum public)
-ED_PK=$(json_field "$PUBLIC_KEYS" ed25519_pk)
-MLDSA_PK=$(json_field "$PUBLIC_KEYS" mldsa65_pk)
-SESSION_PK=$(json_field "$PUBLIC_KEYS" session_pk)
-
 NOW_TS=$(date +%s)
 invoke_and_record stellar contract invoke --id "$MOCK_FAULT_ORACLE_ID" --source-account aegis-deployer --network testnet --send=yes -- init --admin "$ADMIN_ADDR" --price_e8 91000000 --timestamp "$NOW_TS"
-invoke_and_record stellar contract invoke --id "$FLEET_BEACON_ID" --source-account aegis-deployer --network testnet --send=yes -- init_beacon --admin "$ADMIN_ADDR" --initial_wasm_hash "$VAULT_WASM_HASH" --min_timelock_ledgers 5
-
-# Vault #1 = live vault (is_demo_fault_only = false); Vault #2 = isolated mock-fault demo vault (true)
-invoke_and_record stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- init_policy --admin "$ADMIN_ADDR" --ed25519_pk "$ED_PK" --mldsa_alg 3 --mldsa_pk "$MLDSA_PK" --fleet_beacon "$FLEET_BEACON_ID" --sunset_ts 1900000000 --timelock_ledgers 20 --is_demo_fault_only false
 invoke_and_record stellar contract invoke --id "$FLEET_BEACON_ID" --source-account aegis-deployer --network testnet --send=yes -- register_vault --vault "$VAULT_1_ID"
-
-invoke_and_record stellar contract invoke --id "$VAULT_2_ID" --source-account aegis-deployer --network testnet --send=yes -- init_policy --admin "$ADMIN_ADDR" --ed25519_pk "$ED_PK" --mldsa_alg 3 --mldsa_pk "$MLDSA_PK" --fleet_beacon "$FLEET_BEACON_ID" --sunset_ts 1900000000 --timelock_ledgers 20 --is_demo_fault_only true
 invoke_and_record stellar contract invoke --id "$FLEET_BEACON_ID" --source-account aegis-deployer --network testnet --send=yes -- register_vault --vault "$VAULT_2_ID"
 
 echo "[6/9] Configuring Buckets 101/102/103, explicitly allocating token balances, & configuring Oracles..."
-invoke_and_record stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- configure_bucket --mux_id 101 --max_per_tx 5000000 --epoch_cap 10000000 --require_muxed_recipient false
-invoke_and_record stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- configure_bucket --mux_id 102 --max_per_tx 2000000 --epoch_cap 10000000 --require_muxed_recipient false
-invoke_and_record stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- configure_bucket --mux_id 103 --max_per_tx 20000000 --epoch_cap 50000000 --require_muxed_recipient false
+invoke_and_record stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- configure_bucket --mux_id 101 --token "$TOKEN_ID" --max_per_tx 5000000 --window_cap 10000000 --window_ledgers "$LEDGERS_PER_DAY" --require_muxed_recipient false
+invoke_and_record stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- configure_bucket --mux_id 102 --token "$USDC_TOKEN_ID" --max_per_tx 2000000 --window_cap 10000000 --window_ledgers "$LEDGERS_PER_DAY" --require_muxed_recipient false
+invoke_and_record stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- configure_bucket --mux_id 103 --token "$USDC_TOKEN_ID" --max_per_tx 20000000 --window_cap 50000000 --window_ledgers "$LEDGERS_PER_DAY" --require_muxed_recipient false
 
-invoke_and_record stellar contract invoke --id "$TOKEN_ID" --source-account aegis-deployer --network testnet --send=yes -- mint --to "$VAULT_1_ID" --amount 100000000
+invoke_and_record stellar contract invoke --id "$TOKEN_ID" --source-account aegis-deployer --network testnet --send=yes -- mint --to "$VAULT_1_ID" --amount 50000000
 invoke_and_record stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- allocate_unallocated_to_bucket --mux_id 101 --token "$TOKEN_ID" --amount 50000000
-invoke_and_record stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- allocate_unallocated_to_bucket --mux_id 102 --token "$TOKEN_ID" --amount 25000000
-invoke_and_record stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- allocate_unallocated_to_bucket --mux_id 103 --token "$TOKEN_ID" --amount 25000000
 
 USDC_BAL=$(stellar contract invoke --id "$USDC_TOKEN_ID" --source-account aegis-deployer --network testnet --send=no -- balance --id "$ADMIN_ADDR" | tr -d '"\r\n ')
 # Stellar USDC has 7 decimals: 450,000 units = 0.045 USDC.
@@ -238,21 +239,23 @@ invoke_and_record stellar contract invoke --id "$VAULT_1_ID" --source-account ae
 invoke_and_record stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- deposit_to_bucket --mux_id 103 --token "$USDC_TOKEN_ID" --from "$ADMIN_ADDR" --amount "$USDC_AGENT"
 
 invoke_and_record stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- configure_channel_policy --token "$USDC_TOKEN_ID" --channel_factory "$CHANNEL_FACTORY_ID" --allowed_recipients "[\"$RECIPIENT_ADDR\"]" --budget_ceiling 50000000 --refund_waiting_period 12
-invoke_and_record stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- enroll_session_key --mux_id 102 --pubkey "$SESSION_PK" --valid_until_ledger $((DEPLOY_LEDGER + SESSION_TTL_LEDGERS))
 
 CC_POLICY="{\"allowed_domains\":[0,6],\"allowed_recipients\":[\"0000000000000000000000001111111111111111111111111111111111111111\"],\"cctp_forwarder\":\"$CCTP_FORWARDER_ID\",\"cctp_messenger\":\"$CCTP_MESSENGER_ID\",\"cctp_token\":\"$USDC_TOKEN_ID\",\"lz_endpoint\":null,\"max_per_tx\":\"2000000\",\"pq_escalation_threshold\":\"500000\",\"window_cap\":\"5000000\",\"window_ledgers\":720}"
 invoke_and_record stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- configure_cross_chain --mux_id 102 --policy "$CC_POLICY"
 
-ORACLE_LIVE="{\"enabled\":true,\"max_bps_spread\":150,\"max_staleness_secs\":172800,\"primary\":{\"asset_symbol\":\"USDC\",\"contract\":\"$REFLECTOR_ORACLE_ID\",\"decimals\":14,\"feed_id\":\"$ZERO_HASH\",\"kind\":1},\"secondary\":{\"asset_symbol\":\"USDC\",\"contract\":\"$CHAINLINK_ORACLE_ID\",\"decimals\":18,\"feed_id\":\"$CHAINLINK_USDC_FEED_ID\",\"kind\":2}}"
+ORACLE_LIVE="{\"enabled\":true,\"max_bps_spread\":150,\"max_price_e8\":\"103000000\",\"max_staleness_secs\":172800,\"min_price_e8\":\"97000000\",\"primary\":{\"asset_symbol\":\"USDC\",\"contract\":\"$REFLECTOR_ORACLE_ID\",\"decimals\":14,\"feed_id\":\"$ZERO_HASH\",\"kind\":1},\"secondary\":{\"asset_symbol\":\"USDC\",\"contract\":\"$CHAINLINK_ORACLE_ID\",\"decimals\":18,\"feed_id\":\"$CHAINLINK_USDC_FEED_ID\",\"kind\":2}}"
 invoke_and_record stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- configure_oracle_guard --policy "$ORACLE_LIVE"
 
-ORACLE_FAULT="{\"enabled\":true,\"max_bps_spread\":150,\"max_staleness_secs\":172800,\"primary\":{\"asset_symbol\":\"USDC\",\"contract\":\"$REFLECTOR_ORACLE_ID\",\"decimals\":14,\"feed_id\":\"$ZERO_HASH\",\"kind\":1},\"secondary\":{\"asset_symbol\":\"USDC\",\"contract\":\"$MOCK_FAULT_ORACLE_ID\",\"decimals\":8,\"feed_id\":\"$ZERO_HASH\",\"kind\":3}}"
+ORACLE_FAULT="{\"enabled\":true,\"max_bps_spread\":150,\"max_price_e8\":\"103000000\",\"max_staleness_secs\":172800,\"min_price_e8\":\"97000000\",\"primary\":{\"asset_symbol\":\"USDC\",\"contract\":\"$REFLECTOR_ORACLE_ID\",\"decimals\":14,\"feed_id\":\"$ZERO_HASH\",\"kind\":1},\"secondary\":{\"asset_symbol\":\"USDC\",\"contract\":\"$MOCK_FAULT_ORACLE_ID\",\"decimals\":8,\"feed_id\":\"$ZERO_HASH\",\"kind\":3}}"
 invoke_and_record stellar contract invoke --id "$VAULT_2_ID" --source-account aegis-deployer --network testnet --send=yes -- configure_oracle_guard --policy "$ORACLE_FAULT"
 
 echo "      Sealing Vault #1: governance passes from the deployer account to the hybrid quorum..."
 SEAL_TX=$(json_field "$(quorum seal "$VAULT_1_ID")" tx)
 TX_HASHES+=("$SEAL_TX")
 echo "      Sealed (tx: $SEAL_TX)"
+# Session keys granted before sealing are void, so the quorum grants the agent's key now.
+SESSION_TX=$(json_field "$(quorum govern "$VAULT_1_ID" enroll_session_key "{\"mux_id\":\"102\",\"pubkey\":\"0x$SESSION_PK\",\"valid_until_ledger\":$((DEPLOY_LEDGER + SESSION_TTL_LEDGERS))}")" tx)
+TX_HASHES+=("$SESSION_TX")
 
 echo "[7/9] Computing CAP-84 muxed addresses (W101 / W102 / W103)..."
 MUXED_OUTPUT=$(node -e '

@@ -54,13 +54,22 @@ export class HybridQuorum {
     return this.#ed.rawPublicKey();
   }
 
+  publicKey(alg: typeof ALG_ED25519 | typeof ALG_MLDSA65): Uint8Array {
+    return alg === ALG_ED25519 ? this.ed25519PublicKey : this.mldsaPublicKey;
+  }
+
+  /** Signs with a single key, as `enroll_signer` asks of a new one. */
+  signWith(alg: typeof ALG_ED25519 | typeof ALG_MLDSA65, digest: Uint8Array): Uint8Array {
+    return alg === ALG_ED25519
+      ? this.#ed.sign(digest)
+      : ml_dsa65.sign(digest, this.#mldsaSecret, { context: MLDSA_CONTEXT });
+  }
+
   sign(digest: Uint8Array, legs: Legs = HYBRID): SignedLegs {
     return {
-      ed25519_sig: legs.ed25519 ? this.#ed.sign(digest) : undefined,
+      ed25519_sig: legs.ed25519 ? this.signWith(ALG_ED25519, digest) : undefined,
       pq_alg: ALG_MLDSA65,
-      pq_sig: legs.pq
-        ? ml_dsa65.sign(digest, this.#mldsaSecret, { context: MLDSA_CONTEXT })
-        : new Uint8Array(0),
+      pq_sig: legs.pq ? this.signWith(ALG_MLDSA65, digest) : new Uint8Array(0),
     };
   }
 }

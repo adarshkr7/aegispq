@@ -39,7 +39,6 @@ where
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
 pub enum BeaconError {
-    AlreadyInitialized = 1,
     NotInitialized = 2,
     ErrTimelockActive = 5,
     ErrFleetVetoed = 17,
@@ -110,15 +109,12 @@ pub struct FleetBeacon;
 
 #[contractimpl]
 impl FleetBeacon {
-    pub fn init_beacon(
+    pub fn __constructor(
         env: Env,
         admin: Address,
         initial_wasm_hash: BytesN<32>,
         min_timelock_ledgers: u32,
     ) -> Result<(), BeaconError> {
-        if env.storage().instance().has(&BeaconKey::Config) {
-            return Err(BeaconError::AlreadyInitialized);
-        }
         admin.require_auth();
 
         let cfg = BeaconConfig {

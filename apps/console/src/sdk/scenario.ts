@@ -1,14 +1,16 @@
-import { Asset, contract, type Keypair } from '@stellar/stellar-sdk';
+import { Asset, contract, hash, type Keypair } from '@stellar/stellar-sdk';
 import type { Spend } from './digest.js';
 import { CallRejected, describeRejection, type RejectionCode } from './errors.js';
 import { type Invocation, Network, type Receipt } from './network.js';
-import { ED25519_ONLY, HybridQuorum } from './quorum.js';
-import { AegisVault } from './vault.js';
+import { ALG_MLDSA65, ED25519_ONLY, HybridQuorum } from './quorum.js';
+import { AegisVault, vaultConstructorArgs } from './vault.js';
 
 export const XLM = 10_000_000n;
 export const RESERVE = 101n;
 export const OPERATIONS = 102n;
 const LIMIT_PER_PAYMENT = 20n * XLM;
+/** One ledger closes about every five seconds. */
+const LEDGERS_PER_DAY = 17_280;
 
 export interface WasmBundle {
   vault: Uint8Array;
@@ -65,22 +67,25 @@ export async function createTreasury(
   const beaconSpec = contract.Spec.fromWasm(wasm.beacon);
 
   // The two accounts have independent sequence numbers, so their transactions run in parallel.
-  const [vaultDeploy, beacon] = await Promise.all([
-    network
-      .ensureWasm(wasm.vault, operator)
-      .then((wasmHash) => network.deploy(wasmHash, operator))
-      .then((receipt) => {
-        onStep({ title: `Deployed vault ${receipt.value}`, txHash: receipt.hash });
-        return receipt;
-      }),
-    deployBeacon(network, wasm.beacon, beaconSpec, fleetAdmin).then((result) => {
+  const [vaultWasmHash, beacon] = await Promise.all([
+    network.ensureWasm(wasm.vault, operator),
+    deployBeacon(network, wasm, beaconSpec, fleetAdmin).then((result) => {
       onStep({ title: `Deployed fleet beacon ${result.id}`, txHash: result.txHash });
       return result;
     }),
   ]);
+  const beaconId = beacon.id;
+
+  // The constructor installs the quorum's keys, so the vault is never on chain without an owner.
+  const vaultDeploy = await network.deploy(
+    vaultWasmHash,
+    operator,
+    vaultSpec,
+    vaultConstructorArgs(operator.publicKey(), quorum, beaconId),
+  );
+  onStep({ title: `Deployed vault ${vaultDeploy.value}`, txHash: vaultDeploy.hash });
 
   const vault = new AegisVault(network, vaultDeploy.value, vaultSpec);
-  const beaconId = beacon.id;
   const token = Asset.native().contractId(network.passphrase);
   const beaconCall = (fn: string, args: Record<string, unknown>): Invocation => ({
     contractId: beaconId,
@@ -99,18 +104,17 @@ export async function createTreasury(
         fleetAdmin,
       );
     })(),
-    (async () => {
-      await vault.init(operator, quorum, beaconId);
-      await network.invoke(
-        vault.call('configure_bucket', {
-          mux_id: RESERVE,
-          max_per_tx: LIMIT_PER_PAYMENT,
-          epoch_cap: 5n * LIMIT_PER_PAYMENT,
-          require_muxed_recipient: false,
-        }),
-        operator,
-      );
-    })(),
+    network.invoke(
+      vault.call('configure_bucket', {
+        mux_id: RESERVE,
+        token,
+        max_per_tx: LIMIT_PER_PAYMENT,
+        window_cap: 5n * LIMIT_PER_PAYMENT,
+        window_ledgers: LEDGERS_PER_DAY,
+        require_muxed_recipient: false,
+      }),
+      operator,
+    ),
   ]);
   onStep({ title: 'Registered vault and set a 20 XLM limit per payment' });
 
@@ -144,22 +148,17 @@ export async function createTreasury(
 
 async function deployBeacon(
   network: Network,
-  wasm: Uint8Array,
+  wasm: WasmBundle,
   spec: contract.Spec,
   admin: Keypair,
 ): Promise<{ id: string; txHash: string; wasmHash: Uint8Array }> {
-  const wasmHash = await network.ensureWasm(wasm, admin);
-  const { value: id, hash } = await network.deploy(wasmHash, admin);
-  await network.invoke(
-    {
-      contractId: id,
-      spec,
-      fn: 'init_beacon',
-      args: { admin: admin.publicKey(), initial_wasm_hash: wasmHash, min_timelock_ledgers: 1 },
-    },
-    admin,
-  );
-  return { id, txHash: hash, wasmHash };
+  const wasmHash = await network.ensureWasm(wasm.beacon, admin);
+  const { value: id, hash: txHash } = await network.deploy(wasmHash, admin, spec, {
+    admin: admin.publicKey(),
+    initial_wasm_hash: hash(wasm.vault),
+    min_timelock_ledgers: 1,
+  });
+  return { id, txHash, wasmHash };
 }
 
 export function reservePayment(t: Treasury, amount: bigint): Spend {
@@ -171,6 +170,21 @@ export async function pay(t: Treasury, amount: bigint): Promise<Receipt & { call
   const spend = reservePayment(t, amount);
   const call = t.vault.spendCall(spend, await t.vault.signSpend(t.quorum, spend, t.epoch));
   return { ...(await t.network.invoke(call, t.operator)), call };
+}
+
+/** What the beacon's `dispatch_vault_upgrades` reports for each vault. */
+interface DispatchOutcome {
+  vault: string;
+  result: [name: string, code?: number];
+}
+
+/** A vault's refusal does not fail the dispatch for the others, so it has to be read out. */
+function throwUnlessUpgraded(outcomes: DispatchOutcome[]): void {
+  for (const { result } of outcomes) {
+    const [name, code] = result;
+    if (name === 'Refused') throw new CallRejected(`Error(Contract, #${code})`);
+    if (name !== 'Upgraded') throw new CallRejected(`dispatch result: ${name}`);
+  }
 }
 
 /** Simulates a call that must be refused, and records why the network refused it. */
@@ -198,11 +212,8 @@ export async function runAttacks(
   const fleetAdmin = t.fleetAdmin.publicKey();
   const thief = HybridQuorum.generate();
   const spend = reservePayment(t, 5n * XLM);
-  const rekey = vault.call('enroll_signer', {
-    alg_id: 3,
-    pubkey_bytes: thief.mldsaPublicKey,
-    expected_epoch: epoch,
-  });
+  // The thief owns the new key and can prove it; what they lack is the quorum's approval.
+  const rekey = vault.rotateCall(thief, ALG_MLDSA65, epoch);
   const signed = await vault.signSpend(quorum, spend, epoch);
 
   const beaconCall = (fn: string, args: Record<string, unknown>): Invocation => ({
@@ -296,11 +307,13 @@ export async function runAttacks(
         attacker: 'Stolen fleet-admin key',
         expected: 34,
       },
-      () =>
-        network.simulate(
+      async () => {
+        const { value } = await network.simulate<DispatchOutcome[]>(
           beaconCall('dispatch_vault_upgrades', { target_vaults: [vault.id] }),
           fleetAdmin,
-        ),
+        );
+        throwUnlessUpgraded(value);
+      },
     ),
   ];
 

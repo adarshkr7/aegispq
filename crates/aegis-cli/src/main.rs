@@ -7,18 +7,12 @@ use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 
 use aegis_harness::attack_replay::{run_offline_verification_suite, OfflineReport};
-use aegis_harness::crypto_helper::DemoSignerBundle;
 use aegis_harness::event_assert::{
     audit_contract_events, fetch_rpc_baseline, EventAuditResult, RpcVersionInfo,
 };
-use aegis_vault::state::AlgId;
-use soroban_sdk::{BytesN, Env};
 
 #[derive(Parser)]
-#[command(
-    name = "aegis-cli",
-    about = "AegisPQ Protocol 30 verification & signing CLI"
-)]
+#[command(name = "aegis-cli", about = "AegisPQ Protocol 30 verification CLI")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -43,13 +37,6 @@ enum Commands {
         cached_offline: Option<PathBuf>,
         #[arg(long, default_value_t = false)]
         skip_offline: bool,
-    },
-    /// Compute deterministic hex-encoded keys and hybrid signatures for testnet CLI invocations
-    PrintTestnetSignPayload {
-        #[arg(long, default_value_t = 7)]
-        seed: u8,
-        #[arg(long)]
-        digest_hex: String,
     },
     /// Poll Circle Iris Sandbox V2 attestation API for a Stellar Domain 27 CCTP burn tx
     IrisPoll {
@@ -277,36 +264,6 @@ fn main() -> Result<()> {
                 anyhow::bail!("Testnet audit failed");
             }
         }
-        Commands::PrintTestnetSignPayload { seed, digest_hex } => {
-            let env = Env::default();
-            let bundle = DemoSignerBundle::from_seed_byte(seed);
-            let clean = digest_hex.trim_start_matches("0x");
-            let bytes = hex::decode(clean).context("invalid digest_hex")?;
-            let arr: [u8; 32] = bytes
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("digest_hex must be 32 bytes"))?;
-            let digest = BytesN::from_array(&env, &arr);
-
-            let ed_pk = hex::encode(bundle.ed_sk.verifying_key().to_bytes());
-            let ed_sig = hex::encode(bundle.sign_ed25519(&env, &digest).to_array());
-
-            let mldsa_pk_bytes = bundle.mldsa_pk(&env, AlgId::MlDsa65);
-            let mut pk_vec = vec![0u8; mldsa_pk_bytes.len() as usize];
-            mldsa_pk_bytes.copy_into_slice(&mut pk_vec);
-
-            let mldsa_sig_bytes = bundle.sign_mldsa(&env, AlgId::MlDsa65, &digest);
-            let mut sig_vec = vec![0u8; mldsa_sig_bytes.len() as usize];
-            mldsa_sig_bytes.copy_into_slice(&mut sig_vec);
-
-            let out = serde_json::json!({
-                "seed": seed,
-                "ed25519_pk": ed_pk,
-                "ed25519_sig": ed_sig,
-                "mldsa65_pk": hex::encode(pk_vec),
-                "mldsa65_sig": hex::encode(sig_vec)
-            });
-            println!("{}", serde_json::to_string_pretty(&out)?);
-        }
         Commands::IrisPoll {
             tx_hash,
             source_domain,
@@ -398,7 +355,7 @@ fn write_bench_markdown(path: &PathBuf, report: &OfflineReport) -> Result<()> {
     }
     let mut md = String::from(
         "# AegisPQ CAP-87 ML-DSA Soroban Footprint Benchmark\n\n\
-        Measured in `soroban-sdk v30.0.0` default Soroban budget (`execute_spend` = canonical payload hash + domain hash + Ed25519 + CAP-87 ML-DSA + bucket cap & balance + SAC transfer).\n\n\
+        Cost of `execute_spend` in the compiled `aegis_vault.wasm`, run by the `soroban-sdk v30.0.0` host under its default transaction budget (one payment = canonical payload hash + domain hash + Ed25519 + CAP-87 ML-DSA + bucket cap & balance + SAC transfer).\n\n\
         | Scheme | PK Bytes | Sig Bytes | CPU Instructions | Memory Bytes | Fits Single Tx Budget |\n\
         |---|---:|---:|---:|---:|---|\n",
     );

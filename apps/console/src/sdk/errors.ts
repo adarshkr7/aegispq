@@ -2,7 +2,6 @@ import type { xdr } from '@stellar/stellar-sdk';
 
 /** Mirrors `contracts/aegis-vault/src/error.rs`. */
 export const VAULT_ERRORS: Record<number, string> = {
-  1: 'AlreadyInitialized',
   2: 'NotInitialized',
   3: 'ErrModeLocked',
   4: 'ErrMuxMismatch',
@@ -37,6 +36,8 @@ export const VAULT_ERRORS: Record<number, string> = {
   33: 'ErrKeyAlreadyUsed',
   34: 'ErrUpgradeNotApproved',
   35: 'ErrSharedExecutableBound',
+  36: 'ErrTokenMismatch',
+  37: 'ErrOraclePriceOutOfBand',
 };
 
 /** Plain-language reasons for the refusals a person is likely to meet. */
@@ -49,6 +50,7 @@ const REASONS: Record<number, string> = {
   28: 'the bucket does not hold enough',
   29: 'the payment differs from what was signed',
   34: 'the quorum has not approved this code',
+  36: 'the bucket holds another token',
 };
 
 /** Why the network refused a call. `AUTH` means a required authorization was missing. */

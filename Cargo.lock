@@ -7,17 +7,11 @@ name = "aegis-cli"
 version = "0.1.0"
 dependencies = [
  "aegis-harness",
- "aegis-vault",
  "anyhow",
  "clap",
- "ed25519-dalek",
- "hex",
- "ml-dsa",
  "reqwest",
  "serde",
  "serde_json",
- "sha2",
- "soroban-sdk",
 ]
 
 [[package]]

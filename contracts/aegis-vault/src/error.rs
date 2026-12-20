@@ -4,7 +4,6 @@ use soroban_sdk::contracterror;
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
 pub enum AegisError {
-    AlreadyInitialized = 1,
     NotInitialized = 2,
     /// Ed25519-only or downgrade auth rejected once mode >= HYBRID_ENFORCED.
     ErrModeLocked = 3,

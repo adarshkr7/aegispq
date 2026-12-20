@@ -141,12 +141,19 @@ export class Network {
     return wasmHash;
   }
 
-  async deploy(wasmHash: Uint8Array, source: Keypair): Promise<Receipt<string>> {
+  /** Deploys a contract and runs its constructor in the same transaction. */
+  async deploy(
+    wasmHash: Uint8Array,
+    source: Keypair,
+    spec: contract.Spec,
+    args: Record<string, unknown>,
+  ): Promise<Receipt<string>> {
     return this.submit<string>(
       Operation.createCustomContract({
         address: new Address(source.publicKey()),
         wasmHash,
         salt: crypto.getRandomValues(new Uint8Array(32)),
+        constructorArgs: spec.funcArgsToScVals('__constructor', args),
       }),
       source,
     );

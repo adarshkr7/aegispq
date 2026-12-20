@@ -59,7 +59,8 @@ pub struct AegisVault;
 #[contractimpl]
 impl AegisVault {
     #[allow(clippy::too_many_arguments)]
-    pub fn init_policy(
+    /// Runs in the same transaction as deployment, so nobody can set up the vault first.
+    pub fn __constructor(
         env: Env,
         admin: Address,
         ed25519_pk: BytesN<32>,
@@ -70,9 +71,6 @@ impl AegisVault {
         timelock_ledgers: u32,
         is_demo_fault_only: bool,
     ) -> Result<(), AegisError> {
-        if env.storage().instance().has(&DataKey::Policy) {
-            return Err(AegisError::AlreadyInitialized);
-        }
         admin.require_auth();
 
         validate_pq_pubkey(mldsa_alg, &mldsa_pk)?;
@@ -103,7 +101,7 @@ impl AegisVault {
     }
 
     /// Replaces one signing key. `possession_sig` is the new key's own signature over
-    /// `compute_key_possession_digest`: a mistyped key would otherwise lock the vault for good.
+    /// `compute_possession_digest`: a mistyped key would otherwise lock the vault for good.
     pub fn enroll_signer(
         env: Env,
         alg_id: AlgId,

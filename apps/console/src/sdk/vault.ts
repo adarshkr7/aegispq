@@ -1,7 +1,14 @@
 import { contract, type Keypair, type xdr } from '@stellar/stellar-sdk';
-import { authDigest, type Spend, spendPayloadHash, TAG_ACTION, TAG_CHECK_AUTH } from './digest.js';
+import {
+  authDigest,
+  possessionDigest,
+  type Spend,
+  spendPayloadHash,
+  TAG_ACTION,
+  TAG_CHECK_AUTH,
+} from './digest.js';
 import type { ContractSigner, Invocation, Network, Receipt } from './network.js';
-import { ALG_MLDSA65, HYBRID, type HybridQuorum, type Legs } from './quorum.js';
+import { ALG_ED25519, ALG_MLDSA65, HYBRID, type HybridQuorum, type Legs } from './quorum.js';
 
 /** Signature lane reserved for governance; never a funds bucket. */
 export const GOVERNANCE_MUX_ID = 0n;
@@ -36,6 +43,24 @@ export function randomNonce(): bigint {
   return crypto.getRandomValues(new BigUint64Array(1))[0] ?? 0n;
 }
 
+/** Arguments of the vault's constructor. `admin` must sign the deployment. */
+export function vaultConstructorArgs(
+  admin: string,
+  quorum: HybridQuorum,
+  fleetBeacon: string,
+): Record<string, unknown> {
+  return {
+    admin,
+    ed25519_pk: quorum.ed25519PublicKey,
+    mldsa_alg: ALG_MLDSA65,
+    mldsa_pk: quorum.mldsaPublicKey,
+    fleet_beacon: fleetBeacon,
+    sunset_ts: 1_900_000_000n,
+    timelock_ledgers: 1,
+    is_demo_fault_only: false,
+  };
+}
+
 /** Client for one deployed AegisPQ vault. */
 export class AegisVault {
   constructor(
@@ -54,22 +79,6 @@ export class AegisVault {
 
   policy(source: string): Promise<VaultPolicy> {
     return this.view(source, 'get_policy');
-  }
-
-  init(admin: Keypair, quorum: HybridQuorum, fleetBeacon: string): Promise<Receipt> {
-    return this.network.invoke(
-      this.call('init_policy', {
-        admin: admin.publicKey(),
-        ed25519_pk: quorum.ed25519PublicKey,
-        mldsa_alg: ALG_MLDSA65,
-        mldsa_pk: quorum.mldsaPublicKey,
-        fleet_beacon: fleetBeacon,
-        sunset_ts: 1_900_000_000n,
-        timelock_ledgers: 1,
-        is_demo_fault_only: false,
-      }),
-      admin,
-    );
   }
 
   /** Signs vault governance calls. `epoch` is the policy epoch in force when the call checks it. */
@@ -113,6 +122,27 @@ export class AegisVault {
       nonce: randomNonce(),
       validUntilLedger: (await this.network.latestLedger()) + 200,
       payloadHash: spendPayloadHash(spend),
+    });
+  }
+
+  /**
+   * Replaces one signing key. The new key signs too, so a mistyped or lost key is refused here
+   * instead of locking the vault. The caller still has to authorize it with the current quorum.
+   */
+  rotateCall(next: HybridQuorum, alg: typeof ALG_ED25519 | typeof ALG_MLDSA65, epoch: bigint) {
+    const publicKey = next.publicKey(alg);
+    const digest = possessionDigest({
+      networkPassphrase: this.network.passphrase,
+      vault: this.id,
+      alg,
+      publicKey,
+      nextEpoch: epoch + 1n,
+    });
+    return this.call('enroll_signer', {
+      alg_id: alg,
+      pubkey_bytes: publicKey,
+      expected_epoch: epoch,
+      possession_sig: next.signWith(alg, digest),
     });
   }
 

@@ -50,15 +50,16 @@ A team adopts it by deploying a vault, moving funds into it, and sealing it. Not
      key changes and upgrades      ├─ Cross-chain bucket  Circle CCTP, agent allowance, price guard
                                    └─ Agent bucket        pay-per-request AI channels (MPP)
 
-  Fleet beacon: can pause every vault at once; cannot change a vault's code without its quorum
+  Fleet beacon: can pause vaults until their quorum overrides it; cannot change a vault's code
 ```
 
-1. **Sealing removes the classical back door.** A vault that checks post-quantum signatures on payments is still breakable if an ordinary admin account can swap the keys. Entering `HybridEnforced` makes the vault its own administrator: from then on every admin call goes through the contract's `__check_auth` and needs both signatures. The new quorum must co-sign the switch, which proves the ML-DSA key works before the old admin loses control.
+1. **Sealing removes the classical back door.** A vault that checks post-quantum signatures on payments is still breakable if an ordinary admin account can swap the keys. Entering `HybridEnforced` makes the vault its own administrator: from then on every admin call goes through the contract's `__check_auth` and needs both signatures. The new quorum must co-sign the switch, which proves the ML-DSA key works before the old admin loses control. Upgrade approvals and agent keys the old admin granted stop working at that moment. Bucket limits and the channel, bridge and price policies carry over, so check them before you seal.
 2. **Signatures are bound to one action.** The signed digest covers the network, vault, bucket, policy epoch, nonce, expiry and every argument.
-3. **Buckets limit the damage.** Each bucket has its own balance ledger and limits, and can be frozen alone. Buckets are addressable as muxed contract addresses (CAP-84).
+3. **Buckets limit the damage.** Each bucket holds one token, with its own balance ledger, a limit per payment and a limit over a rolling time window. Each can be frozen alone. Buckets are addressable as muxed contract addresses (CAP-84).
 4. **Code upgrades need consent.** A fleet operator can propose an upgrade after a timelock; a sealed vault only accepts a WASM hash its quorum approved.
+5. **The quorum cannot be locked out.** A new key must sign before it replaces an old one, so a mistyped key is refused. The quorum can override a fleet pause for up to 518,400 ledgers (about 30 days) at a time, and write off a loss after an issuer claws back tokens, so neither can freeze the vault for good.
 
-One hybrid payment costs about 4.2M CPU instructions and fits in a normal Soroban transaction ([benchmark](./artifacts/bench-mldsa.md)).
+One hybrid payment costs about 5.8M CPU instructions in the compiled contract and fits in a normal Soroban transaction ([benchmark](./artifacts/bench-mldsa.md)).
 
 ## What is finished and what is not
 
@@ -77,8 +78,7 @@ Limits to know before relying on it:
 - **Not audited.** Neither are the `one-way-channel` contracts it builds on. Testnet only.
 - **AI channel vouchers are still Ed25519.** The quorum approves each channel's deposit, so a forged voucher can take at most that deposit. Pausing the vault cannot cancel vouchers already signed.
 - **The agent's session key is also Ed25519**, limited by expiry, bucket, destination allowlist and a threshold above which the quorum must sign.
-- **The quorum is one Ed25519 key plus one ML-DSA key.** There is no m-of-n, and losing either key locks the vault.
-- **`init_policy` is a separate transaction after deployment.** Someone could initialise your empty vault first; check `get_policy` before funding it.
+- **The quorum is one Ed25519 key plus one ML-DSA key.** There is no m-of-n, and losing either key locks the vault. Replace a key while you still have both with `quorum rotate` (see [AGENTS.md](./AGENTS.md)).
 - The network itself, and the accounts paying fees, still use Ed25519.
 
 ## For developers
@@ -103,14 +103,14 @@ await network.invoke(vault.spendCall(spend, await vault.signSpend(quorum, spend,
 Run the tests (Rust 1.92+ with the `wasm32v1-none` target):
 
 ```bash
-cargo test --workspace                             # 29 tests
-(cd apps/console && npm ci && npm test)            # 9 tests
+cargo test --workspace                             # 42 tests
+(cd apps/console && npm ci && npm test)            # 10 tests
 (cd apps/mpp-proxy && npm ci && npm test)          # 5 tests
 ```
 
 ### The long-running testnet deployment
 
-`npm run demo` covers custody. AI channels, CCTP and the price guard need testnet USDC, so they run on a vault we maintain. Its governance is sealed and its quorum key is not in this repository, so `./scripts/judge-demo.sh --testnet` only works for its maintainers; the transactions below are the evidence. To run your own, see [AGENTS.md](./AGENTS.md).
+`npm run demo` covers custody. AI channels, CCTP and the price guard need testnet USDC, so they run on a vault we maintain. Its governance is sealed and its quorum key is not in this repository, so `./scripts/judge-demo.sh --testnet` only works for its maintainers; the transactions below are the evidence. That vault was deployed before the changes in [TODO.md](./TODO.md), so it runs an older version of the contract than this source; `npm run demo` always deploys the current one. To run your own, see [AGENTS.md](./AGENTS.md).
 
 <!-- deployment:start (generated by scripts/update-readme.mjs) -->
 | Contract | Explorer |

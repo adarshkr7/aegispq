@@ -277,7 +277,7 @@ COMMIT_PK=$(NODE_PATH="$MPP_STAGE_DIR/node_modules" node -e '
 
 SESS_OK=0
 if SESS_OUT=$(stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=no -- get_session_key --pubkey "$SESSION_PK" 2>/dev/null); then
-  VALID_UNTIL_CHK=$(node -e 'const s=JSON.parse(process.argv[1]); console.log(!s.revoked && Number(s.valid_until_ledger) > Number(process.argv[2]) + 200 ? 1 : 0)' "$SESS_OUT" "$LATEST_LEDGER")
+  VALID_UNTIL_CHK=$(node -e 'const s=JSON.parse(process.argv[1]); console.log(!s.revoked && Number(s.epoch) === Number(process.argv[3]) && Number(s.valid_until_ledger) > Number(process.argv[2]) + 200 ? 1 : 0)' "$SESS_OUT" "$LATEST_LEDGER" "$POLICY_EPOCH")
   SESS_OK="$VALID_UNTIL_CHK"
 fi
 if [[ "$SESS_OK" != "1" ]]; then
@@ -293,38 +293,9 @@ if [[ "$NEED_Q_SET" == "1" ]]; then
 fi
 
 echo "[3/6] Upgrade 2 Live (Bucket #103): Action-Bound Hybrid PQ open_inference_channel -> 5-chunk 402 stream -> 1-tx close..."
-VALID_UNTIL_SIG=$((LATEST_LEDGER + 250))
 SALT_HEX=$(node -e 'console.log(require("crypto").createHash("sha256").update("salt-" + process.argv[1]).digest("hex"))' "$RUN_NONCE")
 
-PAY_OPEN_HEX=$(stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=no -- \
-  compute_chan_open_payload_hash \
-  --token "$USDC_TOKEN_ID" \
-  --channel_factory "$CHANNEL_FACTORY_ID" \
-  --salt "$SALT_HEX" \
-  --to "$RECIPIENT_ADDR" \
-  --commitment_key "$COMMIT_PK" \
-  --initial_deposit "$CHANNEL_DEPOSIT" \
-  --refund_waiting_period 12 \
-  --mux_id 103 \
-  --session_key_pk null | tr -d '"\r\n ')
-
-DIGEST_OPEN=$(stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=no -- \
-  compute_auth_digest --mux_id 103 --policy_epoch "$POLICY_EPOCH" --nonce "$RUN_NONCE" --valid_until_ledger "$VALID_UNTIL_SIG" --payload_hash "$PAY_OPEN_HEX" | tr -d '"\r\n ')
-
-SIG_OPEN_JSON=$(quorum sign "$DIGEST_OPEN")
-SIG_OPEN=$(node -e '
-  const j = JSON.parse(process.argv[1]);
-  console.log(JSON.stringify({
-    mux_id: 103,
-    policy_epoch: Number(process.argv[2]),
-    nonce: Number(process.argv[3]),
-    valid_until_ledger: Number(process.argv[4]),
-    payload_hash: process.argv[5],
-    ed25519_sig: j.ed25519_sig,
-    pq_alg: 3,
-    pq_sig: j.mldsa65_sig
-  }));
-' "$SIG_OPEN_JSON" "$POLICY_EPOCH" "$RUN_NONCE" "$VALID_UNTIL_SIG" "$PAY_OPEN_HEX")
+SIG_OPEN=$(quorum sign "$VAULT_1_ID" channel-open "{\"mux_id\":103,\"token\":\"$USDC_TOKEN_ID\",\"channel_factory\":\"$CHANNEL_FACTORY_ID\",\"salt\":\"0x$SALT_HEX\",\"to\":\"$RECIPIENT_ADDR\",\"commitment_key\":\"0x$COMMIT_PK\",\"initial_deposit\":\"$CHANNEL_DEPOSIT\",\"refund_waiting_period\":12}")
 
 if ! OPEN_RAW=$(stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- \
   open_inference_channel --salt "$SALT_HEX" --to "$RECIPIENT_ADDR" --commitment_key "$COMMIT_PK" \
@@ -400,40 +371,17 @@ if stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --
 fi
 echo "      [BLOCKED #23] Session key denied on channel open/top-up (PQ required)"
 
-NONCE_PROBE=$((RUN_NONCE + 1))
-PAY_PROBE_HEX=$(stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=no -- \
-  compute_bridge_payload_hash \
-  --rail 1 \
-  --burn_token "$USDC_TOKEN_ID" \
-  --amount 10000 \
-  --max_fee 0 \
-  --destination_domain 999 \
-  --recipient_hash "0000000000000000000000001111111111111111111111111111111111111111" \
-  --mux_id 102 \
-  --policy_epoch "$POLICY_EPOCH" \
-  --nonce "$NONCE_PROBE" \
-  --session_key_pk "\"${SESSION_PK}\"" | tr -d '"\r\n ')
-DIGEST_PROBE=$(stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=no -- \
-  compute_auth_digest --mux_id 102 --policy_epoch "$POLICY_EPOCH" --nonce "$NONCE_PROBE" --valid_until_ledger "$VALID_UNTIL_SIG" --payload_hash "$PAY_PROBE_HEX" | tr -d '"\r\n ')
-SIG_PROBE_JSON=$(quorum sign-session "$DIGEST_PROBE")
-SIG_PROBE=$(node -e '
-  const j = JSON.parse(process.argv[1]);
-  console.log(JSON.stringify({
-    mux_id: 102,
-    policy_epoch: Number(process.argv[2]),
-    nonce: Number(process.argv[3]),
-    valid_until_ledger: Number(process.argv[4]),
-    payload_hash: process.argv[5],
-    ed25519_sig: j.ed25519_sig,
-    pq_alg: 1,
-    pq_sig: ""
-  }));
-' "$SIG_PROBE_JSON" "$POLICY_EPOCH" "$NONCE_PROBE" "$VALID_UNTIL_SIG" "$PAY_PROBE_HEX")
+# Has the agent key approve a 0.001 USDC CCTP transfer to the given domain.
+EVM_RECIPIENT="0000000000000000000000001111111111111111111111111111111111111111"
+sign_agent_bridge() {
+  quorum sign-session "$VAULT_1_ID" bridge "{\"mux_id\":102,\"rail\":1,\"burn_token\":\"$USDC_TOKEN_ID\",\"amount\":10000,\"max_fee\":0,\"destination_domain\":$1,\"recipient_hash\":\"0x$EVM_RECIPIENT\"}"
+}
+SIG_PROBE=$(sign_agent_bridge 999)
 
 WIN_BEFORE=$(stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=no -- get_sliding_window --mux_id 102 | tr -d '\r')
 if ! DENIED_CC_RAW=$(stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- \
   audit_cross_chain_attempt --rail 1 --mux_id 102 --destination_domain 999 \
-  --recipient_hash "0000000000000000000000001111111111111111111111111111111111111111" \
+  --recipient_hash "$EVM_RECIPIENT" \
   --burn_token "$USDC_TOKEN_ID" --amount 10000 --max_fee 0 \
   --sig "$SIG_PROBE" --session_key_pk "\"${SESSION_PK}\"" 2>&1); then
   echo "ERROR running audit_cross_chain_attempt:" >&2
@@ -467,7 +415,7 @@ echo "      [ORACLE MOCK-FAULT TRIP #19] Isolated demo Vault #2 (Reflector + Moc
 
 if stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=no -- \
   execute_cross_chain_bridge --rail 3 --mux_id 102 --destination_domain 6 \
-  --recipient_hash "0000000000000000000000001111111111111111111111111111111111111111" \
+  --recipient_hash "$EVM_RECIPIENT" \
   --burn_token "$USDC_TOKEN_ID" --amount 10000 --max_fee 0 \
   --sig "$SIG_PROBE" --session_key_pk "\"${SESSION_PK}\"" >/dev/null 2>&1; then
   echo "ERROR: Expected AxelarStub to fail with ErrRailStubOnly (#22)" >&2
@@ -476,39 +424,11 @@ fi
 echo "      [STUB HONESTY #22] AxelarStub & unverified LayerZeroV2 (lz_endpoint=None) reject cleanly"
 
 echo "[5/6] Upgrade 1 Live (Bucket #102): Action-Bound Circle CCTP Domain 27 -> 6 Burn (10,000 units = 0.001 USDC)..."
-NONCE_CCTP=$((RUN_NONCE + 2))
-PAY_CCTP_HEX=$(stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=no -- \
-  compute_bridge_payload_hash \
-  --rail 1 \
-  --burn_token "$USDC_TOKEN_ID" \
-  --amount 10000 \
-  --max_fee 0 \
-  --destination_domain 6 \
-  --recipient_hash "0000000000000000000000001111111111111111111111111111111111111111" \
-  --mux_id 102 \
-  --policy_epoch "$POLICY_EPOCH" \
-  --nonce "$NONCE_CCTP" \
-  --session_key_pk "\"${SESSION_PK}\"" | tr -d '"\r\n ')
-DIGEST_CCTP=$(stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=no -- \
-  compute_auth_digest --mux_id 102 --policy_epoch "$POLICY_EPOCH" --nonce "$NONCE_CCTP" --valid_until_ledger "$VALID_UNTIL_SIG" --payload_hash "$PAY_CCTP_HEX" | tr -d '"\r\n ')
-SIG_SESSION_JSON=$(quorum sign-session "$DIGEST_CCTP")
-SIG_CCTP=$(node -e '
-  const j = JSON.parse(process.argv[1]);
-  console.log(JSON.stringify({
-    mux_id: 102,
-    policy_epoch: Number(process.argv[2]),
-    nonce: Number(process.argv[3]),
-    valid_until_ledger: Number(process.argv[4]),
-    payload_hash: process.argv[5],
-    ed25519_sig: j.ed25519_sig,
-    pq_alg: 1,
-    pq_sig: ""
-  }));
-' "$SIG_SESSION_JSON" "$POLICY_EPOCH" "$NONCE_CCTP" "$VALID_UNTIL_SIG" "$PAY_CCTP_HEX")
+SIG_CCTP=$(sign_agent_bridge 6)
 
 if ! CCTP_RAW=$(stellar contract invoke --id "$VAULT_1_ID" --source-account aegis-deployer --network testnet --send=yes -- \
   execute_cross_chain_bridge --rail 1 --mux_id 102 --destination_domain 6 \
-  --recipient_hash "0000000000000000000000001111111111111111111111111111111111111111" \
+  --recipient_hash "$EVM_RECIPIENT" \
   --burn_token "$USDC_TOKEN_ID" --amount 10000 --max_fee 0 \
   --sig "$SIG_CCTP" --session_key_pk "\"${SESSION_PK}\"" 2>&1); then
   echo "ERROR running execute_cross_chain_bridge:" >&2
