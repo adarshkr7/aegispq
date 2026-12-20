@@ -2,12 +2,16 @@ use soroban_sdk::{token, xdr::ToXdr, Address, Bytes, BytesN, Env, MuxedAddress};
 
 use crate::error::AegisError;
 use crate::state::{
-    extend_persistent_ttl, set_persistent_extended, set_persistent_with_min_ttl, BridgeRail,
-    BucketCap, DataKey, HybridSignature, MAX_SIG_TTL_LEDGERS, NONCE_TTL_MIN_MARGIN,
+    extend_persistent_ttl, set_persistent_extended, set_persistent_with_min_ttl, AlgId, BridgeRail,
+    BucketCap, DataKey, HybridSignature, GOVERNANCE_MUX_ID, MAX_SIG_TTL_LEDGERS,
+    NONCE_TTL_MIN_MARGIN,
 };
 
 pub const DOMAIN_TAG_ACTION_AUTH: &[u8] = b"AEGISPQ_V2_AUTH";
 pub const DOMAIN_TAG_CHECK_AUTH: &[u8] = b"AEGISPQ_V2_CHECK_AUTH";
+
+/// Signed by a new key to show that somebody can use it before it replaces the old one.
+pub const DOMAIN_TAG_KEY_POSSESSION: &[u8] = b"AEGISPQ_V2_KEY_POSSESSION";
 
 pub const ACTION_TAG_SPEND: &[u8] = b"AEGISPQ_V2_SPEND";
 pub const ACTION_TAG_CHAN_OPEN: &[u8] = b"AEGISPQ_V2_CHAN_OPEN";
@@ -52,6 +56,27 @@ pub fn compute_domain_digest_v2(
     preimage.append(&Bytes::from_array(env, &valid_until_ledger.to_be_bytes()));
     preimage.append(&payload_hash.clone().into());
     env.crypto().sha256(&preimage).into()
+}
+
+/// What a key must sign to be enrolled: the key itself, for this vault, for the epoch it opens.
+pub fn compute_key_possession_digest(
+    env: &Env,
+    alg: AlgId,
+    pubkey: &Bytes,
+    next_epoch: u64,
+) -> BytesN<32> {
+    let mut key = Bytes::from_array(env, &(alg as u32).to_be_bytes());
+    key.append(pubkey);
+    let key_hash: BytesN<32> = env.crypto().sha256(&key).into();
+    compute_domain_digest_v2(
+        env,
+        DOMAIN_TAG_KEY_POSSESSION,
+        GOVERNANCE_MUX_ID,
+        next_epoch,
+        0,
+        0,
+        &key_hash,
+    )
 }
 
 /// Canonical payload hash for `execute_spend`.

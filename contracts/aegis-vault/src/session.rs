@@ -14,9 +14,11 @@ use crate::state::{
 ///
 /// Protocol 27 ("Zipper") provides Soroban delegated auth routing primitives, not built-in
 /// TTL/cap/revocation policies; this enforces explicit expiry (`valid_until_ledger`),
-/// revocation persistence, and bucket scoping.
+/// revocation persistence, and bucket scoping. The key dies with the current policy epoch, so
+/// sealing the vault or rotating a signer also cuts off every agent enrolled before it.
 pub fn enroll_session_key_inner(
     env: &Env,
+    epoch: u64,
     signers: &SignerSet,
     mux_id: u64,
     pubkey: BytesN<32>,
@@ -62,6 +64,7 @@ pub fn enroll_session_key_inner(
         pubkey: pubkey.clone(),
         valid_until_ledger,
         revoked: false,
+        epoch,
     };
     let min_ttl = (valid_until_ledger - now).saturating_add(NONCE_TTL_MIN_MARGIN);
     set_persistent_with_min_ttl(env, &key, &entry, min_ttl);
@@ -130,7 +133,10 @@ pub fn verify_auth_with_threshold_read_only(
         if sess.mux_id != mux_id {
             return Err(AegisError::ErrMuxMismatch);
         }
-        if sess.revoked || env.ledger().sequence() > sess.valid_until_ledger {
+        if sess.epoch != config.epoch
+            || sess.revoked
+            || env.ledger().sequence() > sess.valid_until_ledger
+        {
             return Err(AegisError::ErrSessionKeyExpired);
         }
 

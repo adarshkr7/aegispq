@@ -7,6 +7,8 @@ pub const PERSISTENT_TTL_EXTEND_TO: u32 = 500_000;
 pub const MAX_SIG_TTL_LEDGERS: u32 = 50_000;
 pub const NONCE_TTL_MIN_MARGIN: u32 = 100_000;
 pub const MAX_SESSION_TTL_LEDGERS: u32 = 400_000;
+/// About 30 days. A pause override must be renewed, so a forgotten one cannot disarm the beacon.
+pub const MAX_PAUSE_OVERRIDE_LEDGERS: u32 = 518_400;
 pub const MAX_SLIDING_WINDOW_BUCKETS: u32 = 32;
 
 /// Reserved `HybridSignature::mux_id` for self-governance signatures verified by `__check_auth`.
@@ -69,7 +71,7 @@ pub enum AlgId {
     MlDsa44 = 2,
     MlDsa65 = 3,
     MlDsa87 = 4,
-    /// Interface stub slot signaling algorithm agility per SDF Dec 4, 2026 update.
+    /// Reserved ID. The host cannot verify SLH-DSA yet, so every use is refused.
     SlhDsaPlaceholder = 5,
 }
 
@@ -93,7 +95,6 @@ pub struct SignerSet {
     pub ed25519_pk: Option<BytesN<32>>,
     pub mldsa_alg: AlgId,
     pub mldsa_pk: Bytes,
-    pub slhdsa_slot_pk: Option<Bytes>,
 }
 
 #[contracttype]
@@ -173,6 +174,24 @@ pub struct AgentSessionKey {
     pub pubkey: BytesN<32>,
     pub valid_until_ledger: u32,
     pub revoked: bool,
+    /// Policy epoch the key was enrolled under. Sealing or rotating a key voids it.
+    pub epoch: u64,
+}
+
+/// Consent to install one exact WASM, valid only in the epoch it was given.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeConsent {
+    pub wasm_hash: BytesN<32>,
+    pub epoch: u64,
+}
+
+/// Lets quorum-signed actions proceed although the fleet beacon has paused the vault.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PauseOverride {
+    pub until_ledger: u32,
+    pub epoch: u64,
 }
 
 #[contracttype]
@@ -255,8 +274,10 @@ pub enum DataKey {
     OraclePolicy,
     /// Replay protection for inbound CCTP V2 message hashes.
     UsedInboundCctp(BytesN<32>),
-    /// Vault-quorum consent to a fleet upgrade: proposed version -> exact WASM hash.
+    /// Vault-quorum consent to a fleet upgrade: proposed version -> `UpgradeConsent`.
     ApprovedUpgrade(u64),
     /// Set once the vault delegates its code to a CAP-85 shared executable reference.
     SharedExecutable,
+    /// Quorum decision to keep operating through a fleet pause.
+    PauseOverride,
 }

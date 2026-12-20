@@ -103,10 +103,12 @@ fn test_vault_monotonic_migration_sunset_and_slh_stub() {
         Err(Ok(AegisError::AlreadyInitialized))
     );
 
-    // Reserve SLH-DSA slot honestly (epoch advances 1 -> 2)
-    let slh_desc = Bytes::from_slice(&env, b"slh-dsa-shake-128f-slot-v1");
-    let new_epoch = client.enroll_signer(&AlgId::SlhDsaPlaceholder, &slh_desc, &1u64);
-    assert_eq!(new_epoch, 2);
+    // The host cannot verify SLH-DSA, so such a key could never prove possession.
+    let slh_key = Bytes::from_slice(&env, &[1u8; 32]);
+    assert_eq!(
+        client.try_enroll_signer(&AlgId::SlhDsaPlaceholder, &slh_key, &1u64, &slh_key),
+        Err(Ok(AegisError::ErrAlgStubOnly))
+    );
 
     // Advance HybridInit -> HybridEnforced -> PqOnly
     client.advance_mode(&MigrationMode::HybridEnforced);

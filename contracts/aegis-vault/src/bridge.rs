@@ -233,7 +233,7 @@ pub fn evaluate_cross_chain_read_only(
         return Err(AegisError::ErrMuxMismatch);
     }
 
-    ensure_fleet_and_bucket_active_read_only(env, &config.fleet_beacon, mux_id)?;
+    ensure_fleet_and_bucket_active_read_only(env, config, mux_id, session_key_pk.is_none())?;
 
     let cc_policy: CrossChainPolicy = env
         .storage()
@@ -509,7 +509,7 @@ pub fn receive_cctp_inbound_inner(
     if config.is_demo_fault_only {
         return Err(AegisError::ErrInvalidOracleConfig);
     }
-    ensure_fleet_and_bucket_active_read_only(env, &config.fleet_beacon, mux_id)?;
+    ensure_fleet_and_bucket_active_read_only(env, config, mux_id, true)?;
 
     let cc_policy: CrossChainPolicy = env
         .storage()
@@ -632,7 +632,7 @@ pub fn sync_cross_chain_policy_inner(
         .ok_or(AegisError::ErrBucketNotConfigured)?;
     let lz_endpoint = cc_policy.lz_endpoint.ok_or(AegisError::ErrRailStubOnly)?;
 
-    ensure_fleet_and_bucket_active_read_only(env, &config.fleet_beacon, mux_id)?;
+    ensure_fleet_and_bucket_active_read_only(env, config, mux_id, true)?;
 
     let rem_ttl = validate_sig_window(env, sig)?;
     let expected_payload_hash = compute_policy_sync_payload_hash(

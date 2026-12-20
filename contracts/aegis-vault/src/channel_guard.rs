@@ -16,7 +16,7 @@ use crate::muxed::{
 };
 use crate::state::{
     extend_persistent_ttl, set_persistent_extended, BucketCap, ChannelFundingPolicy, ChannelRecord,
-    DataKey, HybridSignature, PolicyConfig, SignerSet,
+    DataKey, HybridSignature, PauseOverride, PolicyConfig, SignerSet,
 };
 
 pub const BUCKET_INFERENCE_ID: u64 = 103;
@@ -68,19 +68,34 @@ pub trait OneWayChannel {
     fn token(env: &Env) -> Address;
 }
 
+/// True while the quorum has chosen to keep operating through a fleet pause.
+pub fn is_pause_overridden(env: &Env, config: &PolicyConfig) -> bool {
+    env.storage()
+        .instance()
+        .get::<_, PauseOverride>(&DataKey::PauseOverride)
+        .is_some_and(|o| o.epoch == config.epoch && env.ledger().sequence() <= o.until_ledger)
+}
+
 /// Pure read-only check verifying FleetBeacon registration/unpaused status and target bucket status.
 /// Performs zero storage writes and zero TTL extensions.
+///
+/// The beacon admin is a classical account, so its pause alone must not be able to lock funds
+/// forever: `quorum_signed` actions go through while a pause override is in force. Agent session
+/// keys never do.
 pub fn ensure_fleet_and_bucket_active_read_only(
     env: &Env,
-    fleet_beacon: &Address,
+    config: &PolicyConfig,
     mux_id: u64,
+    quorum_signed: bool,
 ) -> Result<(), AegisError> {
-    let vs = FleetBeaconViewClient::new(env, fleet_beacon)
-        .try_get_vault_state(&env.current_contract_address())
-        .map_err(|_| AegisError::ErrFleetVetoed)?
-        .map_err(|_| AegisError::ErrFleetVetoed)?;
-    if !vs.registered || vs.paused {
-        return Err(AegisError::ErrFleetVetoed);
+    if !(quorum_signed && is_pause_overridden(env, config)) {
+        let vs = FleetBeaconViewClient::new(env, &config.fleet_beacon)
+            .try_get_vault_state(&env.current_contract_address())
+            .map_err(|_| AegisError::ErrFleetVetoed)?
+            .map_err(|_| AegisError::ErrFleetVetoed)?;
+        if !vs.registered || vs.paused {
+            return Err(AegisError::ErrFleetVetoed);
+        }
     }
 
     let bucket_key = DataKey::Bucket(mux_id);
@@ -99,10 +114,11 @@ pub fn ensure_fleet_and_bucket_active_read_only(
 /// then renews the bucket entry TTL for mutating operations.
 pub fn ensure_fleet_and_bucket_active(
     env: &Env,
-    fleet_beacon: &Address,
+    config: &PolicyConfig,
     mux_id: u64,
+    quorum_signed: bool,
 ) -> Result<(), AegisError> {
-    ensure_fleet_and_bucket_active_read_only(env, fleet_beacon, mux_id)?;
+    ensure_fleet_and_bucket_active_read_only(env, config, mux_id, quorum_signed)?;
     extend_persistent_ttl(env, &DataKey::Bucket(mux_id));
     Ok(())
 }
@@ -190,7 +206,7 @@ pub fn open_inference_channel_inner(
         return Err(AegisError::ErrInvalidPayloadLen);
     }
 
-    ensure_fleet_and_bucket_active(env, &config.fleet_beacon, BUCKET_INFERENCE_ID)?;
+    ensure_fleet_and_bucket_active(env, config, BUCKET_INFERENCE_ID, true)?;
 
     let mut policy: ChannelFundingPolicy = env
         .storage()
@@ -398,7 +414,7 @@ pub fn top_up_inference_channel_inner(
         return Err(AegisError::ErrInvalidAmount);
     }
 
-    ensure_fleet_and_bucket_active(env, &config.fleet_beacon, BUCKET_INFERENCE_ID)?;
+    ensure_fleet_and_bucket_active(env, config, BUCKET_INFERENCE_ID, true)?;
 
     let mut policy: ChannelFundingPolicy = env
         .storage()

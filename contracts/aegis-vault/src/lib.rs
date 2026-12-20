@@ -18,7 +18,7 @@ use soroban_sdk::{
     MuxedAddress, String, Vec,
 };
 
-use crate::adapters::{validate_pq_pubkey, verify_hybrid_auth_core};
+use crate::adapters::{validate_pq_pubkey, verify_hybrid_auth_core, verify_mldsa_leg};
 use crate::bridge::{
     audit_cross_chain_attempt_inner, build_cctp_hook_data, compute_window_bucket_width,
     evaluate_sliding_window, execute_cross_chain_bridge_inner, receive_cctp_inbound_inner,
@@ -37,18 +37,19 @@ use crate::events::{
 use crate::muxed::{
     check_and_record_bucket_spend, check_bucket_cap_read_only, compute_bridge_payload_hash,
     compute_channel_open_payload_hash, compute_channel_topup_payload_hash,
-    compute_domain_digest_v2, compute_policy_sync_payload_hash, compute_spend_payload_hash,
-    credit_bucket_balance, debit_bucket_balance, get_bucket_balance, get_total_allocated_balance,
-    mark_nonce_used, validate_muxed_target, validate_sig_window, verify_vault_outflow_delta,
-    DOMAIN_TAG_ACTION_AUTH, DOMAIN_TAG_CHECK_AUTH,
+    compute_domain_digest_v2, compute_key_possession_digest, compute_policy_sync_payload_hash,
+    compute_spend_payload_hash, credit_bucket_balance, debit_bucket_balance, get_bucket_balance,
+    get_total_allocated_balance, mark_nonce_used, validate_muxed_target, validate_sig_window,
+    verify_vault_outflow_delta, DOMAIN_TAG_ACTION_AUTH, DOMAIN_TAG_CHECK_AUTH,
 };
 use crate::oracle_guard::{check_oracle_guard_if_configured, validate_oracle_policy_config};
 use crate::session::{enroll_session_key_inner, revoke_session_key_inner};
 use crate::state::{
     extend_instance_ttl, extend_persistent_ttl, set_persistent_extended, AgentSessionKey, AlgId,
     BridgeRail, BucketCap, ChannelFundingPolicy, ChannelRecord, CrossChainPolicy, DataKey,
-    HybridSignature, MigrationMode, OracleGuardPolicy, PolicyConfig, SignerSet, SlidingWindowState,
-    WindowBucketEntry, GOVERNANCE_MUX_ID,
+    HybridSignature, MigrationMode, OracleGuardPolicy, PauseOverride, PolicyConfig, SignerSet,
+    SlidingWindowState, UpgradeConsent, WindowBucketEntry, GOVERNANCE_MUX_ID,
+    MAX_PAUSE_OVERRIDE_LEDGERS,
 };
 
 #[contract]
@@ -91,7 +92,6 @@ impl AegisVault {
             ed25519_pk: Some(ed25519_pk),
             mldsa_alg,
             mldsa_pk,
-            slhdsa_slot_pk: None,
         };
 
         env.storage().instance().set(&DataKey::Policy, &config);
@@ -102,11 +102,14 @@ impl AegisVault {
         Ok(())
     }
 
+    /// Replaces one signing key. `possession_sig` is the new key's own signature over
+    /// `compute_key_possession_digest`: a mistyped key would otherwise lock the vault for good.
     pub fn enroll_signer(
         env: Env,
         alg_id: AlgId,
         pubkey_bytes: Bytes,
         expected_epoch: u64,
+        possession_sig: Bytes,
     ) -> Result<u64, AegisError> {
         let mut config = Self::load_policy(&env)?;
         config.admin.require_auth();
@@ -117,33 +120,30 @@ impl AegisVault {
 
         let mut signers = Self::load_signers(&env)?;
         let fp: BytesN<32> = env.crypto().sha256(&pubkey_bytes).into();
+        config.epoch = config.epoch.saturating_add(1);
+        let possession = compute_key_possession_digest(&env, alg_id, &pubkey_bytes, config.epoch);
 
         match alg_id {
             AlgId::Ed25519 => {
                 if config.mode >= MigrationMode::PqOnly {
                     return Err(AegisError::ErrModeLocked);
                 }
-                if pubkey_bytes.len() != 32 {
-                    return Err(AegisError::ErrInvalidPayloadLen);
-                }
-                let mut arr = [0u8; 32];
-                pubkey_bytes.copy_into_slice(&mut arr);
-                signers.ed25519_pk = Some(BytesN::from_array(&env, &arr));
+                let pk: BytesN<32> = pubkey_bytes
+                    .try_into()
+                    .map_err(|_| AegisError::ErrInvalidPayloadLen)?;
+                let sig: BytesN<64> = possession_sig
+                    .try_into()
+                    .map_err(|_| AegisError::ErrInvalidPayloadLen)?;
+                env.crypto().ed25519_verify(&pk, &possession.into(), &sig);
+                signers.ed25519_pk = Some(pk);
             }
-            AlgId::MlDsa44 | AlgId::MlDsa65 | AlgId::MlDsa87 => {
-                validate_pq_pubkey(alg_id, &pubkey_bytes)?;
+            _ => {
+                verify_mldsa_leg(&env, alg_id, &pubkey_bytes, &possession, &possession_sig)?;
                 signers.mldsa_alg = alg_id;
                 signers.mldsa_pk = pubkey_bytes;
             }
-            AlgId::SlhDsaPlaceholder => {
-                if pubkey_bytes.is_empty() || pubkey_bytes.len() > 128 {
-                    return Err(AegisError::ErrInvalidPayloadLen);
-                }
-                signers.slhdsa_slot_pk = Some(pubkey_bytes);
-            }
         }
 
-        config.epoch = config.epoch.saturating_add(1);
         env.storage().instance().set(&DataKey::Policy, &config);
         extend_instance_ttl(&env);
         set_persistent_extended(&env, &DataKey::Signers, &signers);
@@ -276,6 +276,33 @@ impl AegisVault {
         Ok(())
     }
 
+    /// Lets quorum-signed payments proceed through a fleet pause until `until_ledger`, at most
+    /// about 30 days away. A past ledger ends the override. Only a sealed vault can use this:
+    /// before that, the override itself would rest on a classical key.
+    pub fn override_fleet_pause(env: Env, until_ledger: u32) -> Result<(), AegisError> {
+        let config = Self::load_policy(&env)?;
+        config.admin.require_auth();
+        if config.admin != env.current_contract_address() {
+            return Err(AegisError::ErrInvalidQuorum);
+        }
+        let now = env.ledger().sequence();
+        if until_ledger <= now {
+            env.storage().instance().remove(&DataKey::PauseOverride);
+        } else if until_ledger - now > MAX_PAUSE_OVERRIDE_LEDGERS {
+            return Err(AegisError::ErrInvalidAmount);
+        } else {
+            env.storage().instance().set(
+                &DataKey::PauseOverride,
+                &PauseOverride {
+                    until_ledger,
+                    epoch: config.epoch,
+                },
+            );
+        }
+        emit_fleet_tick(&env, symbol_short!("override"), config.epoch, until_ledger);
+        Ok(())
+    }
+
     /// Authenticated deposit path into a specific CAP-84 bucket's per-token balance ledger.
     pub fn deposit_to_bucket(
         env: Env,
@@ -374,7 +401,7 @@ impl AegisVault {
             return Err(AegisError::ErrMuxMismatch);
         }
 
-        ensure_fleet_and_bucket_active(&env, &config.fleet_beacon, mux_id)?;
+        ensure_fleet_and_bucket_active(&env, &config, mux_id, true)?;
 
         // When Bucket #103 has ChannelPolicy configured, enforce that #103 funds
         // can only flow to allowlisted channel recipients via open/top_up.
@@ -461,7 +488,7 @@ impl AegisVault {
             if sig.mux_id != mux_id {
                 return Err(AegisError::ErrMuxMismatch);
             }
-            ensure_fleet_and_bucket_active(&env, &config.fleet_beacon, mux_id)?;
+            ensure_fleet_and_bucket_active(&env, &config, mux_id, true)?;
             let bucket: BucketCap = env
                 .storage()
                 .persistent()
@@ -528,6 +555,7 @@ impl AegisVault {
 
     /// Records the vault quorum's consent to one fleet upgrade (exact version and WASM hash).
     /// Required from `HybridEnforced` on, because the beacon admin is a classical account.
+    /// Void after the policy epoch changes, so consent given before sealing does not survive it.
     pub fn approve_fleet_upgrade(
         env: Env,
         proposed_version: u64,
@@ -538,7 +566,10 @@ impl AegisVault {
         set_persistent_extended(
             &env,
             &DataKey::ApprovedUpgrade(proposed_version),
-            &wasm_hash,
+            &UpgradeConsent {
+                wasm_hash,
+                epoch: config.epoch,
+            },
         );
         emit_fleet_tick(
             &env,
@@ -571,8 +602,12 @@ impl AegisVault {
 
         if config.mode >= MigrationMode::HybridEnforced {
             let consent_key = DataKey::ApprovedUpgrade(proposed_version);
-            let approved: Option<BytesN<32>> = env.storage().persistent().get(&consent_key);
-            if approved.as_ref() != Some(&new_wasm_hash) {
+            let approved: Option<UpgradeConsent> = env.storage().persistent().get(&consent_key);
+            let required = UpgradeConsent {
+                wasm_hash: new_wasm_hash.clone(),
+                epoch: config.epoch,
+            };
+            if approved != Some(required) {
                 return Err(AegisError::ErrUpgradeNotApproved);
             }
             env.storage().persistent().remove(&consent_key);
@@ -813,6 +848,21 @@ impl AegisVault {
         )
     }
 
+    /// The digest a key must sign to be enrolled in the current epoch.
+    pub fn compute_possession_digest(
+        env: Env,
+        alg_id: AlgId,
+        pubkey_bytes: Bytes,
+    ) -> Result<BytesN<32>, AegisError> {
+        let next_epoch = Self::load_policy_read_only(&env)?.epoch.saturating_add(1);
+        Ok(compute_key_possession_digest(
+            &env,
+            alg_id,
+            &pubkey_bytes,
+            next_epoch,
+        ))
+    }
+
     pub fn compute_check_auth_digest(
         env: Env,
         mux_id: u64,
@@ -973,7 +1023,14 @@ impl AegisVault {
         let config = Self::load_policy(&env)?;
         config.admin.require_auth();
         let signers = Self::load_signers(&env)?;
-        enroll_session_key_inner(&env, &signers, mux_id, pubkey, valid_until_ledger)
+        enroll_session_key_inner(
+            &env,
+            config.epoch,
+            &signers,
+            mux_id,
+            pubkey,
+            valid_until_ledger,
+        )
     }
 
     pub fn revoke_session_key(env: Env, pubkey: BytesN<32>) -> Result<(), AegisError> {

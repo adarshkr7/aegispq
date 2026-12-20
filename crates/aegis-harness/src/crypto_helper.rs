@@ -81,6 +81,14 @@ impl DemoSignerBundle {
         }
     }
 
+    /// Proof of possession for `enroll_signer`.
+    pub fn sign_possession(&self, env: &Env, alg: AlgId, digest: &BytesN<32>) -> Bytes {
+        match alg {
+            AlgId::Ed25519 => self.sign_ed25519(env, digest).into(),
+            _ => self.sign_mldsa(env, alg, digest),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn sign_hybrid(
         &self,
