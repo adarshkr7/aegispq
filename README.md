@@ -23,7 +23,7 @@ cd aegispq
 npm run demo
 ```
 
-In about a minute this deploys **your own vault** on Stellar testnet, makes a real payment from it, then attacks it eight ways. It prints an explorer link for each milestone and exits non-zero if any attack gets a result other than the expected refusal.
+In about two minutes this deploys **your own vault** on Stellar testnet, makes a real payment from it, then attacks it eight ways. It prints an explorer link for each milestone and exits non-zero if any attack gets a result other than the expected refusal.
 
 To do the same in a browser and try your own payments, run `npm run console` and open <http://localhost:5173>.
 
