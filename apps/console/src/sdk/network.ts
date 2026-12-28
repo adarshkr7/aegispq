@@ -2,7 +2,6 @@ import {
   Account,
   Address,
   authorizeEntry,
-  BASE_FEE,
   contract,
   hash,
   Keypair,
@@ -19,6 +18,8 @@ const POLL_MS = 1_000;
 const CONFIRM_TIMEOUT_MS = 60_000;
 const TX_TIMEOUT_SECS = 120;
 const MAX_ATTEMPTS = 5;
+/** Inclusion bid in stroops. The 100-stroop minimum can be outbid when testnet is busy. */
+const INCLUSION_FEE = '100000';
 
 export interface Receipt<T = unknown> {
   hash: string;
@@ -220,7 +221,7 @@ export class Network {
   }
 
   #build(op: xdr.Operation, account: Account) {
-    return new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: this.passphrase })
+    return new TransactionBuilder(account, { fee: INCLUSION_FEE, networkPassphrase: this.passphrase })
       .addOperation(op)
       .setTimeout(TX_TIMEOUT_SECS)
       .build();
